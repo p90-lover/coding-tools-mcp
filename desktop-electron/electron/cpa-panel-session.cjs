@@ -67,6 +67,16 @@ function installCpaPanelSession({ webContents, webFrameMain, getConnection, logg
     }
   }
 
+  function isProviderManagerPage(frame) {
+    if (!frame || frame.isDestroyed() || webContents.isDestroyed()) return false;
+    try {
+      const location = new URL(frame.url);
+      return isManagedPanel(frame.parent) && location.origin === origin
+        && (location.pathname === PROVIDER_MANAGER_RESOURCES || location.pathname === `${PROVIDER_MANAGER_RESOURCES}index.html`)
+        && !location.username && !location.password;
+    } catch { return false; }
+  }
+
   /** Whether this frame is the Codex Auto Review plugin's page, a direct child iframe of the panel. */
   function isAutoReviewPage(frame) {
     if (!frame || frame.isDestroyed() || webContents.isDestroyed()) return false;
@@ -93,7 +103,7 @@ function installCpaPanelSession({ webContents, webFrameMain, getConnection, logg
           && (target.pathname.startsWith(`/v0/management/${autoReviewPluginOf(location.pathname)}/`)
             || (String(method).toUpperCase() === "GET" && target.pathname === ACCOUNT_LIST_PATH));
       }
-      return isManagedPanel(frame.parent)
+      return (isManagedPanel(frame.parent) || (location.pathname.startsWith(CPA_HELPER_RESOURCE_PREFIX) && isProviderManagerPage(frame.parent)))
         && location.origin === origin
         && (location.pathname.startsWith(CPA_HELPER_RESOURCE_PREFIX) || location.pathname.startsWith(CLINE_RESOURCE_PREFIX))
         && !location.username && !location.password

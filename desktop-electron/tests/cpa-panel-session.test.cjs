@@ -111,6 +111,40 @@ test("managed iframe seeds one auto-login navigation and only its management req
   assert.equal(f.frame.reloads, 1);
 });
 
+test("Provider Manager's Helper tab receives only the Helper API credential scope", async () => {
+  const f = fixture(); f.install();
+  await f.webContents.listeners("did-frame-finish-load")[0]({}, false, 5, 9);
+  const marker = f.sessionStorage.getItem("coding-tools-cpa-session");
+  const manager = { url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/index.html`, parent: f.frame, top: f.mainFrame, isDestroyed: () => false };
+  const helper = { url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/helper/index.html`, parent: manager, top: f.mainFrame, isDestroyed: () => false };
+  const requestHeaders = { Authorization: `Bearer ${marker}` };
+  assert.deepEqual(await f.request({ frame: helper, url: `${ORIGIN}/v0/management/cpa-helper/status`, requestHeaders }), {
+    requestHeaders: { Authorization: `Bearer ${SECRET}` },
+  });
+  for (const url of [`${ORIGIN}/v0/management/config`, `${ORIGIN}/v0/management/auth-files`,
+    `${ORIGIN}/v0/management/cline-pass-switcher/api/state`, `${ORIGIN}/v0/management/cpa-helper-evil/status`]) {
+    assert.deepEqual(await f.request({ frame: helper, url, requestHeaders }), { requestHeaders });
+  }
+  assert.equal(JSON.stringify(f.frame.scripts).includes(SECRET), false);
+});
+
+test("nested Helper credential scope rejects unknown, cross-origin and destroyed parents", async () => {
+  const f = fixture(); f.install();
+  await f.webContents.listeners("did-frame-finish-load")[0]({}, false, 5, 9);
+  const requestHeaders = { Authorization: `Bearer ${f.sessionStorage.getItem("coding-tools-cpa-session")}` };
+  const manager = { url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/index.html`, parent: f.frame, top: f.mainFrame, isDestroyed: () => false };
+  const helper = { url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/helper/index.html`, parent: manager, top: f.mainFrame, isDestroyed: () => false };
+  for (const parent of [
+    { ...manager, url: `${ORIGIN}/v0/resource/plugins/other/index.html` },
+    { ...manager, url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/unknown.html` },
+    { ...manager, url: "http://localhost:8317/v0/resource/plugins/cpa-provider-manager/index.html" },
+    { ...manager, url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager-evil/index.html` },
+    { ...manager, parent: f.mainFrame }, { ...manager, isDestroyed: () => true },
+  ]) assert.deepEqual(await f.request({ frame: { ...helper, parent }, url: `${ORIGIN}/v0/management/cpa-helper/status`, requestHeaders }), { requestHeaders });
+  assert.deepEqual(await f.request({ frame: { ...helper, url: `${ORIGIN}/v0/resource/plugins/cpa-provider-manager/cline/index.html` },
+    url: `${ORIGIN}/v0/management/cline-pass-switcher/api/state`, requestHeaders }), { requestHeaders });
+});
+
 test("panel storage entries carry only the marker, including CPA Helper's raw key slot", () => {
   const marker = `coding-tools-${"b".repeat(48)}`;
   const entries = new Map(panelStorageEntries(ORIGIN, marker));
