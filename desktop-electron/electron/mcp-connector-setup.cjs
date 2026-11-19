@@ -221,6 +221,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
   let errorCause = null;
   const causeWord = (value) => String(value ?? "").toLowerCase().replace(/[^a-z0-9_.+/-]/g, "").slice(0, 60) || "none";
   let navigationRequest = null, navigationAccountId = null, navigationVersion = 0;
+  const connectors = new Map();
   const header = (headers, wanted) => {
     const key = Object.keys(headers || {}).find(name => name.toLowerCase() === wanted);
     return key && typeof headers[key] === "string" ? headers[key] : null;
@@ -268,6 +269,10 @@ async function observeMcpSetupContext(contents, tunnelId) {
       if (url.origin === "https://chatgpt.com" && ((request.method === "POST"
         && url.pathname === "/backend-api/aip/connectors/mcp/list_accessible")
         || (request.method === "GET" && url.pathname === "/backend-api/ps/plugins/list"))) kind = "chatgpt";
+      // ASDK plugin detail pages no longer expose #custom-connector-tunnel-id; the page still
+      // fetches the connector metadata, which includes the saved tunnel_id.
+      if (url.origin === "https://chatgpt.com" && request.method === "GET"
+        && /^\/backend-api\/aip\/connectors\/asdk_app_[a-f0-9]+$/i.test(url.pathname)) kind = "asdk";
       if (url.origin === "https://api.openai.com") {
         if (request.method === "POST" && url.pathname === "/v1/dashboard/onboarding/login") kind = "login";
         else if (request.method === "GET" && url.pathname === "/v1/dashboard/organization/permissions") kind = "permissions";
@@ -295,7 +300,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
       latest.set(fact.key, fact.sequence);
       // Invalidate captured proof as soon as a different context is requested, before its response.
       if (kind === "chatgpt" && activeAccountId !== fact.account) { activeAccountId = null; selectionVersion++; }
-      else if (kind !== "chatgpt" && kind !== "login") {
+      else if (kind !== "chatgpt" && kind !== "login" && kind !== "asdk") {
         if (!fact.org) { if (organizationId !== null) platformSelectionVersion++; organizationId = null; }
         else {
           const data = organizations.get(fact.org) || { permissions: null, tunnels: null };
@@ -327,7 +332,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
       // The page dropped its own request (a tab switch, a re-render, Platform's sign-in redirect):
       // no answer either way, so nothing is confirmed and nothing failed. Sending it already cleared
       // any different context it asked for, so only a later answered request can confirm that.
-      if (params.canceled === true) return;
+      if (params.canceled === true || fact.kind === "asdk") return;
       failed(fact, null, `load_failed:${causeWord(params.errorText)}`); return;
     }
     if (method === "Network.responseReceived") {
@@ -341,6 +346,13 @@ async function observeMcpSetupContext(contents, tunnelId) {
         requests.delete(id);
         failed(fact, null, "signed_out", CHATGPT_SIGNED_OUT);
         return;
+      }
+      if (fact.kind === "asdk") {
+        if (url.origin !== fact.origin || url.pathname !== fact.path || !Number.isInteger(status)
+          || !mimeType.includes("application/json") || status < 200 || status >= 300) {
+          requests.delete(id); return;
+        }
+        fact.responseOk = true; return;
       }
       if (url.origin !== fact.origin || url.pathname !== fact.path || !Number.isInteger(status) || !mimeType.includes("application/json")) {
         requests.delete(id);
@@ -359,16 +371,28 @@ async function observeMcpSetupContext(contents, tunnelId) {
     if (method !== "Network.loadingFinished") return;
     requests.delete(id);
     if (!fact.responseOk || (typeof params.encodedDataLength === "number" && params.encodedDataLength > limit)
-      || (fact.kind !== "login" && !fact.org)) {
+      || (fact.kind !== "login" && fact.kind !== "asdk" && !fact.org)) {
       failed(fact, null, !fact.responseOk ? "no_response" : fact.kind !== "login" && !fact.org ? "no_org" : "too_large");
       return;
     }
     void client.sendCommand("Network.getResponseBody", { requestId: id }).then(result => {
-      if (disposed || latest.get(fact.key) !== fact.sequence || fact.identityVersion !== platformIdentityVersion) return;
+      if (disposed || latest.get(fact.key) !== fact.sequence
+        || (fact.kind !== "asdk" && fact.identityVersion !== platformIdentityVersion)) return;
       if (typeof result?.body !== "string" || result.body.length > (result.base64Encoded ? Math.ceil(limit / 3) * 4 : limit)) throw unavailable();
       const text = result.base64Encoded ? Buffer.from(result.body, "base64").toString("utf8") : result.body;
       if (Buffer.byteLength(text) > limit) throw unavailable();
       const json = JSON.parse(text);
+      if (fact.kind === "asdk") {
+        const id = typeof json?.id === "string" && /^asdk_app_[a-f0-9]+$/i.test(json.id) ? json.id.toLowerCase() : null;
+        const name = typeof json?.name === "string" && json.name.trim() && json.name.length <= 200 ? json.name.trim() : null;
+        const capturedTunnel = typeof json?.tunnel_id === "string" && /^tunnel_[a-f0-9]{32}$/.test(json.tunnel_id) ? json.tunnel_id : null;
+        const pathId = String(fact.path || "").match(/\/(asdk_app_[a-f0-9]+)$/i)?.[1]?.toLowerCase();
+        if (id && name && capturedTunnel && json.connector_type === "MCP" && pathId === id) {
+          connectors.set(id, { id, name, tunnelId: capturedTunnel, connectorType: "MCP" });
+          metadataVersion++;
+        }
+        return;
+      }
       if (fact.kind === "login") {
         if (typeof json?.user?.id !== "string" || !/^user-[A-Za-z0-9_-]{1,120}$/.test(json.user.id)
           || !Array.isArray(json.user.orgs?.data) || json.user.orgs.data.length > 1024) throw unavailable();
@@ -392,7 +416,8 @@ async function observeMcpSetupContext(contents, tunnelId) {
       }
       metadataVersion++;
     }).catch(problem => {
-      if (latest.get(fact.key) !== fact.sequence || fact.identityVersion !== platformIdentityVersion) return;
+      if (latest.get(fact.key) !== fact.sequence
+        || fact.kind === "asdk" || fact.identityVersion !== platformIdentityVersion) return;
       // Not JSON, JSON of the wrong shape or size, or a body Chromium no longer holds.
       failed(fact, null, problem instanceof SyntaxError ? "body_parse"
         : problem?.message === unavailable().message ? "body_shape" : "body_read");
@@ -405,7 +430,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
     client.off("detach", onDetach);
     if (attached) { try { client.detach(); } catch {} }
     attached = false;
-    requests.clear(); organizations.clear(); latest.clear(); user = null;
+    requests.clear(); organizations.clear(); latest.clear(); connectors.clear(); user = null;
     navigationRequest = null; navigationAccountId = null;
   };
   try {
@@ -416,6 +441,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
   return {
     snapshot: () => structuredClone({ activeAccountId, selectionVersion, navigationAccountId, navigationVersion,
       platformSelectionVersion, platformIdentityVersion, metadataVersion, error, errorCause,
+      connectors: [...connectors.values()],
       platform: { user, organizationId, permissions: organizations.get(organizationId)?.permissions ?? null,
         tunnels: organizations.get(organizationId)?.tunnels ?? null } }),
     // The failure as an error, or null: its message stays the words the connector command maps
@@ -938,6 +964,24 @@ function extensionHelpersSource({ testLegacy = false } = {}) {
 })();`;
 }
 
+function asdkConnectorIdFromPluginPath(pathname) {
+  const match = String(pathname || "").match(/^\/plugins\/plugin_(asdk_app_[a-f0-9]+)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function asdkIdentityLook(snapshot, settings, pluginPath) {
+  const id = asdkConnectorIdFromPluginPath(pluginPath);
+  if (!id) return { status: "inapplicable" };
+  const found = (snapshot && Array.isArray(snapshot.connectors) ? snapshot.connectors : [])
+    .find(entry => String(entry?.id || "").toLowerCase() === id);
+  if (!found) return { status: "missing" };
+  if (found.connectorType !== "MCP" || found.tunnelId !== settings?.tunnelId) return { status: "mismatch" };
+  if (String(found.name || "").replace(/\s+/g, " ").trim() !== String(settings?.name || "").replace(/\s+/g, " ").trim()) {
+    return { status: "mismatch" };
+  }
+  return { status: "verified", identity: { verified: true, href: pluginPath, name: settings.name, tunnelId: found.tunnelId } };
+}
+
 /**
  * Creates the ChatGPT connector for the main tunnel, or with `target` ({ tunnelId, partition }) for
  * an extra tunnel in its account's browser partition; the caller records an extra tunnel's connector.
@@ -1228,8 +1272,29 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
       if (prepared.existing && !shared) {
         await freshContext();
         await popup.webContents.executeJavaScript(extensionHelpersSource(), true);
-        const identity = await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.inspectTunnelConnectorIdentity(${JSON.stringify(settings)})`, true);
+        let identity;
+        try {
+          identity = await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.inspectTunnelConnectorIdentity(${JSON.stringify(settings)})`, true);
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== UNVERIFIED_CONNECTOR) throw error;
+        }
         await freshContext();
+        if (identity?.verified !== true || identity.name !== settings.name || identity.tunnelId !== settings.tunnelId
+          || identity.href !== url.pathname) {
+          // ChatGPT's ASDK plugin page no longer exposes #custom-connector-tunnel-id; the page's
+          // own connector metadata still names the saved tunnel.
+          const deadline = Date.now() + 8_000;
+          let look = asdkIdentityLook(observer.snapshot(), settings, url.pathname);
+          while (look.status === "missing" && Date.now() < deadline && !popup.isDestroyed()) {
+            checkHost();
+            if (observer.snapshot().error) throw observer.failure();
+            await new Promise(resolve => setTimeout(resolve, 50));
+            look = asdkIdentityLook(observer.snapshot(), settings, url.pathname);
+          }
+          await freshContext();
+          if (look.status !== "verified") throw new Error(UNVERIFIED_CONNECTOR);
+          identity = look.identity;
+        }
         if (identity?.verified !== true || identity.name !== settings.name || identity.tunnelId !== settings.tunnelId
           || identity.href !== url.pathname) throw new Error(UNVERIFIED_CONNECTOR);
       }
