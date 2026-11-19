@@ -1148,21 +1148,45 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
       }
       const freshContext = async () => {
         checkHost();
-        const before = observer.snapshot(), version = navigationVersion;
+        const before = observer.snapshot();
         const matches = snapshot => !snapshot.error && snapshot.activeAccountId === context.workspaceId
           && snapshot.selectionVersion === initial.selectionVersion
           && snapshot.platformSelectionVersion === initial.platformSelectionVersion
           && snapshot.platformIdentityVersion === initial.platformIdentityVersion && snapshot.metadataVersion === initial.metadataVersion;
-        if (navigationChanged || !matches(before) || context.workspaceId !== initial.activeAccountId
-          || new URL(popup.webContents.getURL()).pathname !== expectedPath) throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
-        const current = await popup.webContents.executeJavaScript(chatGptMcpContextScript(before.activeAccountId), true);
+        const pathMatches = () => new URL(popup.webContents.getURL()).pathname === expectedPath;
+        const identityHolds = (snapshot, seen) => !snapshot.error && snapshot.activeAccountId === context.workspaceId
+          && seen.userId === context.userId && seen.workspaceId === context.workspaceId
+          && seen.workspaceRole === context.workspaceRole && seen.workspaceStructure === context.workspaceStructure;
+        // Live 2026-11-19: after Platform returned and the intended workspace was restored, Connect
+        // still threw on this check. ChatGPT's plugins page did an in-place same-path navigation,
+        // and a late Platform metadata body arrived during the context read. Neither changes the
+        // verified user or workspace. Adopt a new baseline when only those observation versions
+        // moved, and keep failing when the account, workspace, page, or unexpected navigation did.
+        const adoptBaseline = async snapshot => {
+          if (!shared && !existingOnly) {
+            snapshot = await evidence(item => !item.error && item.activeAccountId === context.workspaceId
+              && item.platform.user && item.platform.organizationId && item.platform.permissions && item.platform.tunnels);
+          } else if (!matches(snapshot)) {
+            snapshot = await evidence(item => !item.error && item.activeAccountId === context.workspaceId);
+          }
+          if (navigationChanged || !pathMatches() || snapshot.activeAccountId !== context.workspaceId) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          initial = snapshot;
+          return snapshot;
+        };
+        if (navigationChanged || before.error || before.activeAccountId !== context.workspaceId
+          || context.workspaceId !== initial.activeAccountId || !pathMatches()) {
+          throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+        }
+        if (!matches(before)) await adoptBaseline(before);
+        const current = await popup.webContents.executeJavaScript(chatGptMcpContextScript(context.workspaceId), true);
         checkHost();
-        const after = observer.snapshot();
-        if (navigationChanged || version !== navigationVersion || !matches(after)
-          || current.userId !== context.userId || current.workspaceId !== context.workspaceId
-          || current.workspaceRole !== context.workspaceRole || current.workspaceStructure !== context.workspaceStructure) {
+        let after = observer.snapshot();
+        if (navigationChanged || !pathMatches() || !identityHolds(after, current)) {
           throw new Error("The MCP authentication or workspace context changed. Retry in the intended workspace.");
         }
+        if (!matches(after)) after = await adoptBaseline(after);
         if (shared) {
           if (current.workspaceStructure !== "workspace" || shared.workspaceId !== current.workspaceId
             || shared.memberUserId !== current.userId || shared.tunnelId !== settings.tunnelId) {

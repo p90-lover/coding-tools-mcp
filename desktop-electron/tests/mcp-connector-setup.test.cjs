@@ -407,6 +407,8 @@ test("the production connector action verifies fresh owner and workspace proof b
     { name: "a transient publisher result cannot be replayed", business: true, shared: true, transient: true, replay: true },
     { name: "an owner creator explicitly selects its intended workspace in a fresh popup", business: true, selectAdmin: true },
     { name: "an owner creator re-selects its workspace after Platform returns to a different one", business: true, platformResetsWorkspace: true },
+    { name: "an in-place plugins navigation after Platform returns does not abort Official Connect", business: true, platformResetsWorkspace: true, inplaceAfterPlatform: true },
+    { name: "a late Platform metadata refresh after returning to plugins does not abort Official Connect", business: true, platformResetsWorkspace: true, latePlatformMetadata: true },
     // Live 2026-11-13: the shown account's card read "ChatGPT verification is required in Coding Tools
     // Browser" while it was signed in: the Browser's own page (no ChatGPT tab open, a failed load)
     // answered "signed out" without asking. The setup's page proves the session for every account.
@@ -454,6 +456,13 @@ test("the production connector action verifies fresh owner and workspace proof b
       isDestroyed: () => destroyed,
       executeJavaScript: async script => {
         if (script.includes('fetch("/api/auth/session"')) {
+          if (platformVisits > 0 && scenario.inplaceAfterPlatform) {
+            contents.emit("did-start-navigation", {}, url, true, true);
+          }
+          if (platformVisits > 0 && scenario.latePlatformMetadata) {
+            network.observed("GET", "https://api.openai.com/v1/tunnels", { "openai-organization": org }, { tunnels: [{ id: tunnelId,
+              creator: userId, workspace_ids: [businessId], organization_ids: [] }] });
+          }
           const entry = id => ({ can_access_with_session: true, account: { account_id: id, account_user_role: workspaceRole,
             structure: id === personalId ? "personal" : "workspace", plan_type: id === personalId ? "free" : "team", name: "Fixture workspace", is_deactivated: false } });
           const requested = script.match(/activeAccountId: "([a-f0-9-]+)"/)?.[1] || accountId;
