@@ -236,10 +236,12 @@ async function createWorkspaceConnector(options) {
     // stops this setup (browser stopOperationFor); each inspection reads the signal from options.
     options = { ...options, stopSignal: browserHost.operationSignal?.() ?? null };
     const member = await inspectChatGptAccount({ ...options, partition: target.partition, assertCurrent });
-    const connect = (partition, context, shared) => createConfiguredConnector({ ...options,
-      operationHeld: true, expectedContext: context, shared, assertCurrent,
+    const connect = (partition, context, shared, selectWorkspace = false) => createConfiguredConnector({ ...options,
+      operationHeld: true, expectedContext: context, shared, selectWorkspace, assertCurrent,
       target: { ...target, partition }, onContext });
-    if (member.workspaceStructure !== "workspace" || isWorkspaceOwner(member)) return connect(target.partition, member);
+    if (member.workspaceStructure !== "workspace" || isWorkspaceOwner(member)) {
+      return connect(target.partition, member, undefined, member.workspaceStructure === "workspace");
+    }
     if (!["account-admin", "standard-user"].includes(member.workspaceRole)) throw new Error(ADMIN_REQUIRED);
     try {
       return await createConfiguredConnector({ ...options, operationHeld: true,

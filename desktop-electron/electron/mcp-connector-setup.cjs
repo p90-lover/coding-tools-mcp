@@ -1114,7 +1114,37 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
         platformPhase = false;
         await navigate("https://chatgpt.com/plugins?view=personal");
         initial = await evidence(snapshot => snapshot.activeAccountId);
-        if (initial.activeAccountId !== context.workspaceId) throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+        // Returning from Platform can drop the ChatGPT workspace selection; restore the
+        // already-verified workspace instead of treating that as a context change.
+        if (initial.activeAccountId !== context.workspaceId) {
+          if (context.workspaceStructure !== "workspace" || !context.workspaceName) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          const membership = await popup.webContents.executeJavaScript(chatGptMcpContextScript(context.workspaceId), true);
+          checkHost();
+          if (membership.userId !== context.userId || membership.workspaceId !== context.workspaceId
+            || membership.workspaceRole !== context.workspaceRole
+            || membership.workspaceStructure !== context.workspaceStructure) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          await popup.webContents.executeJavaScript(extensionHelpersSource(), true);
+          const beforeNavigation = observer.snapshot();
+          navigating = true;
+          try {
+            await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.selectWorkspace(${JSON.stringify(context.workspaceName)})`, true);
+            await evidence(snapshot => snapshot.activeAccountId === context.workspaceId
+              || (snapshot.navigationVersion > beforeNavigation.navigationVersion && snapshot.navigationAccountId === context.workspaceId));
+          } finally { navigating = false; }
+          await navigate("https://chatgpt.com/plugins?view=personal");
+          initial = await evidence(snapshot => snapshot.activeAccountId === context.workspaceId);
+          const restored = await popup.webContents.executeJavaScript(chatGptMcpContextScript(initial.activeAccountId), true);
+          checkHost();
+          if (initial.activeAccountId !== context.workspaceId || restored.userId !== context.userId
+            || restored.workspaceId !== context.workspaceId || restored.workspaceRole !== context.workspaceRole
+            || restored.workspaceStructure !== context.workspaceStructure) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+        }
       }
       const freshContext = async () => {
         checkHost();

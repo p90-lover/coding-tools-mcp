@@ -406,6 +406,7 @@ test("the production connector action verifies fresh owner and workspace proof b
     { name: "an unavailable shared plugin does not seed a member binding", business: true, shared: true, transient: true, sharedUnavailable: true, error: /plugin connection/ },
     { name: "a transient publisher result cannot be replayed", business: true, shared: true, transient: true, replay: true },
     { name: "an owner creator explicitly selects its intended workspace in a fresh popup", business: true, selectAdmin: true },
+    { name: "an owner creator re-selects its workspace after Platform returns to a different one", business: true, platformResetsWorkspace: true },
     // Live 2026-11-13: the shown account's card read "ChatGPT verification is required in Coding Tools
     // Browser" while it was signed in: the Browser's own page (no ChatGPT tab open, a failed load)
     // answered "signed out" without asking. The setup's page proves the session for every account.
@@ -437,7 +438,7 @@ test("the production connector action verifies fresh owner and workspace proof b
       ...(scenario.oversized ? { padding: "x".repeat(64 * 1024) } : {}) });
     fs.writeFileSync(bindingPath, original);
     const network = fakeMcpNetwork(), counts = { create: 0, open: 0, confirm: 0 };
-    let platformVisits = 0, blockedRedirects = 0;
+    let platformVisits = 0, blockedRedirects = 0, platformWorkspaceReset = false;
     let accountId = scenario.business && !scenario.selectAdmin ? businessId : personalId, userId = initialUser, destroyed = false, busy = false, url = "about:blank", windowCount = 0;
     let workspaceRole = scenario.shared ? "standard-user" : scenario.creatorRole ?? "account-owner", publishing = false, held = false, publisherResult;
     const runtimeHost = runtime();
@@ -564,6 +565,10 @@ test("the production connector action verifies fresh owner and workspace proof b
               });
             } else observePlatform();
           } else if (next.startsWith("https://chatgpt.com/plugins")) {
+            if (scenario.platformResetsWorkspace && platformVisits > 0 && !platformWorkspaceReset) {
+              accountId = personalId;
+              platformWorkspaceReset = true;
+            }
             select(accountId);
             if (scenario.redirect) {
               const destination = "https://frame.invalid/redirect", mainFrame = scenario.redirect === "unknown" ? undefined : scenario.redirect === "main";
