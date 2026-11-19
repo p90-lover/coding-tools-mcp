@@ -3532,6 +3532,10 @@ function registerIpc({ logger, stateStore }) {
         send("launcher:state-changed", state);
         startCatalogVerificationMonitor({ logger, stateStore });
       }
+      if (accountId) {
+        const recorded = await browserAccounts.recordConnector(accountId, { bound: true });
+        if (recorded) publishBrowserAccounts();
+      }
       publishOperation({ name: "mcp-connector-create", status: "completed", message: result.created ? "ChatGPT connector created" : "ChatGPT connector already exists" });
       return result;
     } catch (error) {

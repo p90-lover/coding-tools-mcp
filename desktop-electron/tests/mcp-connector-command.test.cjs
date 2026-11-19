@@ -250,7 +250,7 @@ test("the real main action uses the current account-switch state before creating
     createMcpConnectorCommand: options => { run = options.run; return {}; },
     IS_DEV_PROFILE: false, runtimeStartupInFlight: Promise.resolve(), quitting: false,
     shutdownInProgress: false, browserAccountsStatus: () => ({ switching }),
-    browserAccounts: { accountIdOfPartition: () => "main" }, runtimeSupervisor: null,
+    browserAccounts: { accountIdOfPartition: () => "main", recordConnector: () => true }, runtimeSupervisor: null,
     runtimeHost: { currentOperation: () => null }, browserHost: host,
     createConfiguredConnector: async options => { assert.equal(options.browserHost, host); created++; return { created: true }; },
     openConfiguredTunnelSettings: async options => {
@@ -259,7 +259,7 @@ test("the real main action uses the current account-switch state before creating
       settingsOpened++;
       return { opened: true };
     },
-    stateStore: { update: value => value }, publishOperation() {}, send() {}, logger: { warn() {} },
+    stateStore: { update: value => value }, publishOperation() {}, publishBrowserAccounts() {}, send() {}, logger: { warn() {} },
     startCatalogVerificationMonitor() {}, automaticMcpAttempt: { pid: 1, failures: 0, retryAt: null },
   };
   vm.runInNewContext(source.slice(start, end), settledFocus(context));
@@ -299,7 +299,7 @@ test("the real main action selects the captured account's tunnel and waits for r
     { name: "aborts completion if the account switches while the binding is saved", accountId: "account-2", state: "ready", extra: true, switchesDuringBinding: true },
   ]) await t.test(scenario.name, async () => {
     let run, monitors = 0;
-    const created = [], bindings = [], reconnected = [], stateUpdates = [];
+    const created = [], bindings = [], reconnected = [], stateUpdates = [], recordedAccounts = [], publishedAccounts = [];
     const host = { partition: "persist:account-2", ready: async () => {} };
     const binding = { userId: "user-fixture", workspaceId: "6d4774fd-0e67-4b5b-a3b7-4c0e61357122", tunnelId: "tunnel_account_2" };
     const tunnel = { id: "extra-id", tunnelId: "tunnel_account_2", accountId: scenario.accountId, state: scenario.state };
@@ -322,7 +322,10 @@ test("the real main action selects the captured account's tunnel and waits for r
       createMcpConnectorCommand: options => { run = options.run; return {}; },
       IS_DEV_PROFILE: false, runtimeStartupInFlight: Promise.resolve(), quitting: false,
       shutdownInProgress: false, browserAccountsStatus: () => ({ switching: false }),
-      browserAccounts: { accountIdOfPartition: partition => partition === "persist:account-2" ? "account-2" : "account-1" },
+      browserAccounts: {
+        accountIdOfPartition: partition => partition === "persist:account-2" ? "account-2" : "account-1",
+        recordConnector: (id, value) => { recordedAccounts.push({ id, ...value }); return true; },
+      },
       runtimeSupervisor: { extraTunnels }, runtimeHost: { currentOperation: () => null }, browserHost: host,
       createConfiguredConnector: async options => {
         created.push(options);
@@ -330,7 +333,7 @@ test("the real main action selects the captured account's tunnel and waits for r
         options.assertCurrent?.();
         return { created: true, href: "/plugins/account-2", binding };
       },
-      stateStore: { update: value => { stateUpdates.push(value); return value; } }, publishOperation() {}, send() {}, logger: { warn() {} },
+      stateStore: { update: value => { stateUpdates.push(value); return value; } }, publishOperation() {}, publishBrowserAccounts: () => { publishedAccounts.push(true); }, send() {}, logger: { warn() {} },
       startCatalogVerificationMonitor: () => { monitors++; }, automaticMcpAttempt: { pid: 1, failures: 0, retryAt: null },
     };
     vm.runInNewContext(source.slice(start, end), settledFocus(context));
@@ -352,6 +355,9 @@ test("the real main action selects the captured account's tunnel and waits for r
       }
     }
     const usesPrimary = scenario.extra === false;
+    const recordsBound = !(scenario.switches || scenario.staysUnready || scenario.switchesDuringSetup || scenario.switchesDuringBinding);
+    assert.deepEqual(recordedAccounts, recordsBound ? [{ id: "account-2", bound: true }] : []);
+    assert.equal(publishedAccounts.length, recordsBound ? 1 : 0);
     assert.equal(stateUpdates.length, usesPrimary ? 1 : 0, "extra tunnel creation cannot mark the main connector state");
     assert.equal(monitors, usesPrimary ? 1 : 0, "extra tunnel creation cannot start main connector verification");
     assert.deepEqual(reconnected, scenario.state === "ready" ? [] : [tunnel.id]);
