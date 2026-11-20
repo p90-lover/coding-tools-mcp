@@ -1727,7 +1727,7 @@ class BrowserHost {
     this.bindBrowserKeys(contents, { shown: () => this.userTabs.get(tab.id) === tab });
     contents.setWindowOpenHandler(({ url }) => {
       if (allowedAuthUrl(url)) {
-        if (this.externalLogin && browserInteractionModeFor(this) === "automatic") {
+        if (this.externalLogin && browserInteractionModeFor(this) === "automatic" && chatGptSignInNavigation(contents.getURL(), url)) {
           this.requestChromeLogin(contents);
           return { action: "deny" };
         }
@@ -1891,7 +1891,7 @@ class BrowserHost {
     this.bindBrowserKeys(contents, { shown });
     contents.setWindowOpenHandler(({ url }) => {
       if (allowedAuthUrl(url)) {
-        if (this.externalLogin && browserInteractionModeFor(this) === "automatic") {
+        if (this.externalLogin && browserInteractionModeFor(this) === "automatic" && chatGptSignInNavigation(contents.getURL(), url)) {
           this.requestChromeLogin(contents);
           return { action: "deny" };
         }
@@ -1914,7 +1914,7 @@ class BrowserHost {
       return { action: "deny" };
     });
     on("will-navigate", (event, url) => {
-      if (this.externalLogin && browserInteractionModeFor(this) === "automatic" && allowedAuthUrl(url) && !signOutUrl(url)) {
+      if (this.externalLogin && browserInteractionModeFor(this) === "automatic" && chatGptSignInNavigation(contents.getURL(), url)) {
         event.preventDefault();
         this.requestChromeLogin(contents);
       }
