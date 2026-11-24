@@ -486,13 +486,14 @@ class BrowserControlServer {
         if (!['completed', 'failed', 'aborted'].includes(body.status)) {
           throw new Error("manual turn status is invalid");
         }
-        this.reportTurnEvent({ type: "end", traceId: body.traceId, status: body.status, conversationKey: body.conversationKey, manual: true });
         const release = host.endManualTurn(
           body.traceId,
           body.helperPid,
           body.status,
           body.retain === true,
         );
+        // Reported once the host accepted it: a stale or duplicate end it refuses is no end.
+        this.reportTurnEvent({ type: "end", traceId: body.traceId, status: body.status, conversationKey: body.conversationKey, manual: true });
         writeJson(response, 200, { ok: true, ...release });
         return;
       }
@@ -538,10 +539,6 @@ class BrowserControlServer {
         return;
       } else {
         if (!['completed', 'failed', 'aborted', 'superseded'].includes(body.status)) throw new Error("turn status is invalid");
-        this.reportTurnEvent({
-          type: "end", traceId: body.traceId, status: body.status, conversationKey: body.conversationKey,
-          message: typeof body.message === "string" ? body.message : undefined, manual: false,
-        });
         const release = await host.endTurn(
           body.traceId,
           body.helperPid,
@@ -551,6 +548,11 @@ class BrowserControlServer {
           body.retain === true,
           body.connectorBound === true,
         );
+        // Reported once the host accepted it: a stale or duplicate end it refuses is no end.
+        this.reportTurnEvent({
+          type: "end", traceId: body.traceId, status: body.status, conversationKey: body.conversationKey,
+          message: typeof body.message === "string" ? body.message : undefined, manual: false,
+        });
         this.logger.info("browser.turn_ended", { traceId: body.traceId, status: body.status });
         writeJson(response, 200, { ok: true, ...release });
         return;

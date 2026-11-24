@@ -991,3 +991,31 @@ test("ordinary native fetches remain cookie-less even when fetch options ask for
   assert.equal(sent.useSessionCookies, false);
   assert.equal(sent.headers.cookie, undefined);
 });
+
+test("a turn's end reaches the event observer only once the host accepted it", async () => {
+  // Bug hunt 2026-11-24 I7: the end event was reported before endTurn/endManualTurn checked the owner
+  // and pid, so a stale or duplicate end that was refused (400) still marked a running turn ended.
+  const observed = [];
+  const host = {
+    browserInteractionMode: () => "automatic",
+    beginTurn: () => ({ surfaceId: "launcher_surface_id_0123456789AB", tabId: "tab-1", reused: false, connectorBound: false }),
+    heartbeatTurn: () => {},
+    endTurn: (traceId, helperPid) => { if (helperPid !== process.pid) throw new Error("turn ownership mismatch"); return { cancelledByUser: false }; },
+  };
+  const server = await new BrowserControlServer({
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    getBrowserHost: () => host, getPreferences: () => ({}),
+    onTurnEvent: (event) => observed.push(event),
+  }).start();
+  const { endpoint, token } = server.descriptor();
+  const post = (path, body) => fetch(`${endpoint}${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    assert.equal((await post("/v1/turn/start", { traceId: "trace_end_1", helperPid: process.pid, conversationKey: "c".repeat(64) })).status, 200);
+    assert.equal((await post("/v1/turn/end", { traceId: "trace_end_1", helperPid: process.pid + 1, status: "completed" })).status, 400);
+    assert.deepEqual(observed.map((event) => event.type), ["start"], "a refused end is not an end");
+    assert.equal((await post("/v1/turn/end", { traceId: "trace_end_1", helperPid: process.pid, status: "completed" })).status, 200);
+    assert.deepEqual(observed.map((event) => event.type), ["start", "end"]);
+  } finally { await server.close(); }
+});
