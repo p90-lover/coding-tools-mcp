@@ -13,6 +13,7 @@ const MODELS_CACHE_WAIT_MS = 3_500;
 const MODELS_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 // A catalog cached for a sign-in not used this long is gone with it (tokens rotate).
 const MODELS_CACHE_KEEP_MS = 7 * 24 * 60 * 60_000;
+const MODELS_CACHE_PRUNE_MS = 24 * 60 * 60_000;
 const { releaseRetainedConversation } = require("./retained-turn-release.cjs");
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -708,13 +709,14 @@ class BrowserControlServer {
   }
 
   // Files for older sign-ins (one ~600 KB copy per rotated token, 18 here on 2026-10-22) and stray
-  // temporaries are dropped once per run, before the first write.
+  // temporaries are dropped on a write at most once a day.
   writeModelsCache(file, contentType, body) {
     this.modelsCacheWrites ??= new Map();
     const write = (this.modelsCacheWrites.get(file) ?? Promise.resolve()).then(async () => {
       await fs.promises.mkdir(this.modelsCacheDir, { recursive: true });
-      if (!this.modelsCachePruned) {
-        this.modelsCachePruned = true;
+      // At most daily: a run long enough to rotate its sign-in token several times keeps no stale copies.
+      if (!(Date.now() - (this.modelsCachePrunedAt ?? -Infinity) < MODELS_CACHE_PRUNE_MS)) {
+        this.modelsCachePrunedAt = Date.now();
         const now = Date.now();
         for (const name of await fs.promises.readdir(this.modelsCacheDir)) {
           const other = path.join(this.modelsCacheDir, name);

@@ -1019,3 +1019,29 @@ test("a turn's end reaches the event observer only once the host accepted it", a
     assert.deepEqual(observed.map((event) => event.type), ["start", "end"]);
   } finally { await server.close(); }
 });
+
+test("old model-catalog copies are pruned at most daily, not only on a run's first write", async (t) => {
+  // Bug hunt 2026-11-24 I8: the prune ran once per app run, so a long-running app kept a ~600 KB
+  // catalog file for every rotated sign-in token until it restarted.
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const root = path.resolve(__dirname, "../../aiTemp", `ct-models-prune-${process.pid}`);
+  fs.mkdirSync(root, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-24T00:00:00Z") });
+  const server = new BrowserControlServer({ logger: { info() {}, warn() {}, error() {}, debug() {} },
+    getBrowserHost: () => null, getPreferences: () => ({}), modelsCacheDir: root });
+  const old = (name) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, "{}");
+    const at = new Date(Date.now() - 8 * 24 * 60 * 60_000);
+    fs.utimesSync(file, at, at);
+  };
+  old("first-old.json");
+  await server.writeModelsCache(path.join(root, "a.json"), "application/json", "{}");
+  assert.ok(!fs.existsSync(path.join(root, "first-old.json")), "the first write prunes");
+  old("rotated-later.json");
+  t.mock.timers.setTime(Date.now() + 25 * 60 * 60_000);
+  await server.writeModelsCache(path.join(root, "b.json"), "application/json", "{}");
+  assert.ok(!fs.existsSync(path.join(root, "rotated-later.json")), "a day later the next write prunes again");
+});
