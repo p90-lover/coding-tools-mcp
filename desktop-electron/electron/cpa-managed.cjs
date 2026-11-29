@@ -839,14 +839,32 @@ function refreshConfiguration(state, managementKey, proxyApiKey, outboundProxyUr
   return "written";
 }
 
+/**
+ * CPA's management key for the person's own apps on this PC: SHA and Shadow SHA sign in to CPA's management
+ * center with it, so their CPA panel opens signed in. It sits in CPA's private state folder beside config.yaml,
+ * which already holds the proxy key those apps read (the person chose a folder-protected file, 2026-11-29).
+ * Written only when it changes; returns "unchanged" or "written".
+ */
+const MANAGEMENT_KEY_FILE = "management-key.json";
+function shareManagementKey(state, managementKey) {
+  const filePath = path.join(state, MANAGEMENT_KEY_FILE);
+  const next = `${JSON.stringify({ version: 1, managementKey })}\n`;
+  try { if (fs.readFileSync(filePath, "utf8") === next) return "unchanged"; }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  writePrivateFileAtomic(filePath, next);
+  return "written";
+}
+
 function refresh(stateValue) {
   const state = requiredAbsolutePath(stateValue, "CPA state root");
+  const managementKey = requiredSecret("CODING_TOOLS_CPA_MANAGEMENT_KEY");
   const result = refreshConfiguration(
     state,
-    requiredSecret("CODING_TOOLS_CPA_MANAGEMENT_KEY"),
+    managementKey,
     requiredSecret("CODING_TOOLS_CPA_PROXY_API_KEY"),
     String(process.env.CODING_TOOLS_CPA_OUTBOUND_PROXY_URL || ""),
   );
+  shareManagementKey(state, managementKey);
   console.log(`CPA configuration ${result}`);
 }
 
@@ -874,6 +892,7 @@ function run(homeValue, stateValue) {
     String(process.env.CODING_TOOLS_CPA_OUTBOUND_PROXY_URL || ""),
   ));
   if (process.platform !== "win32") fs.chmodSync(configPath, 0o600);
+  shareManagementKey(state, managementKey);
   removeOldMainLogs(state);
   endStaleCpa(8317);
 
@@ -944,6 +963,7 @@ module.exports = {
   prepare,
   refreshConfiguration,
   run,
+  shareManagementKey,
   runtimeConfiguration,
   withOpenAIResponsesRoute,
   removeOldMainLogs,
