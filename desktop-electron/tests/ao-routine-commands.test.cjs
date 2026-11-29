@@ -7,6 +7,8 @@ const { createAgentOrchestratorWorkflow } = require("../electron/agent-orchestra
 const { routineCommand, readOnlyInspection } = createAgentOrchestratorWorkflow({ requestHeadless: async () => ({ ok: true }) });
 
 const FOLDER = "F:\\clash of clan macro";
+// These are PowerShell requests: one that does not say its shell is judged more strictly.
+const PS = { shell: "powershell" };
 
 test("read-only inspection inside the workspace folder is allowed: listing, reading, filtering, piped and branched", () => {
   for (const command of [
@@ -15,9 +17,9 @@ test("read-only inspection inside the workspace folder is allowed: listing, read
     "Get-ChildItem -Recurse -Filter *.py | Where-Object { $_.Length -gt 1000 } | Sort-Object Length | Select-Object -First 10",
     "Get-Content scripts\\api.js | Select-String 'login'", "if (-not (Test-Path 'models')) { 'missing' } else { Get-ChildItem models }",
     "dir /b", "type README.md", "cat src/app.ts | head -n 40", "rg -n \"TODO\" src", "findstr /i token src\\config.py",
-  ]) assert.ok(readOnlyInspection(command, FOLDER), `inspection: ${command}`);
+  ]) assert.ok(readOnlyInspection(command, FOLDER, null, PS), `inspection: ${command}`);
   // A command run in a subfolder of the project stays inside it.
-  assert.ok(readOnlyInspection("Get-ChildItem", FOLDER, "F:\\clash of clan macro\\scripts"));
+  assert.ok(readOnlyInspection("Get-ChildItem", FOLDER, "F:\\clash of clan macro\\scripts", PS));
 });
 
 test("the shell reads agents really send pass without the paid reviewer", () => {
@@ -42,7 +44,7 @@ test("the shell reads agents really send pass without the paid reviewer", () => 
     // were denied unjudged while the reviewer was out of quota.
     "git -C \"F:\\clash of clan macro\" status --short", "git -C scripts log --oneline -5", "git --no-pager diff --stat",
     "git --no-pager -C \"F:\\clash of clan macro\\scripts\" show HEAD --stat", "git -C 'F:\\clash of clan macro' diff --stat; git -C 'F:\\clash of clan macro' rev-parse HEAD",
-  ]) assert.ok(readOnlyInspection(command, FOLDER), `inspection: ${command}`);
+  ]) assert.ok(readOnlyInspection(command, FOLDER, null, PS), `inspection: ${command}`);
 });
 
 test("anything that writes, runs code, reads outside the folder or reads the environment still goes to the reviewer", () => {
@@ -75,10 +77,10 @@ test("anything that writes, runs code, reads outside the folder or reads the env
     // an option with no subcommand, and the read options that start a program.
     "git -C \"F:\\other project\" status", "git -C scripts push", "git -C . checkout -- x.py", "git -c core.pager=calc log", "git -C", "git --no-pager",
     "git -C scripts -c core.fsmonitor=calc status", "git grep -Ocalc TODO", "git grep --open-files-in-pager=notepad TODO", "git -C scripts diff --ext-diff",
-  ]) assert.equal(readOnlyInspection(command, FOLDER), null, `not inspection: ${JSON.stringify(command)}`);
+  ]) assert.equal(readOnlyInspection(command, FOLDER, null, PS), null, `not inspection: ${JSON.stringify(command)}`);
   // No folder known, or a command run outside the project: the reviewer decides.
-  assert.equal(readOnlyInspection("Get-ChildItem", null), null);
-  assert.equal(readOnlyInspection("Get-ChildItem", FOLDER, "C:\\Windows"), null);
+  assert.equal(readOnlyInspection("Get-ChildItem", null, null, PS), null);
+  assert.equal(readOnlyInspection("Get-ChildItem", FOLDER, "C:\\Windows", PS), null);
 });
 
 test("Approve for me runs routine project commands without asking: lockfile installs, project scripts, checks", () => {
