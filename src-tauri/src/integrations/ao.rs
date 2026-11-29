@@ -863,6 +863,8 @@ pub const GRANT_BUILD_CHANGED: &str =
 pub const GRANT_MISSING: &str =
     "The run has no approval (it was stopped or its team changed); start it again";
 const GRANT_INVALID: &str = "AO background run grant expired or changed";
+/// How long an unused grant is handed back as it is when the same run is granted again unchanged.
+const GRANT_REUSE_MS: u64 = 10 * 60 * 1000;
 
 /// The person-facing wording of a refused reservation, or None when the refusal is a genuine
 /// revision change or an internal detail that callers keep generic. Only fixed, known messages
@@ -1032,14 +1034,29 @@ pub fn grant_run(
             _ => remaining_reworks,
         })
         .sum();
-    let max_turns = max_turns.min(usize::from(u8::MAX));
+    let max_turns = max_turns.min(usize::from(u8::MAX)) as u8;
     let run = &mut data.ao_runs[index];
+    // The same run granted again a moment ago, and its grant still unused: the new grant would differ
+    // only in its times, so the run is handed back unchanged and the store has nothing to save. A
+    // chat whose start failed before its turn asked again every 1.5 s, and each new grant rewrote
+    // the whole 22 MB store (2026-11-29).
+    if run.grant.as_ref().is_some_and(|grant| {
+        grant.turns_started == 0
+            && grant.max_turns == max_turns
+            && grant.graph_sha256 == fingerprint
+            && grant.executable_sha256 == executable_sha256
+            && now_ms >= grant.granted_at_ms
+            && now_ms - grant.granted_at_ms < GRANT_REUSE_MS
+            && now_ms < grant.expires_at_ms
+    }) {
+        return Ok(run.clone());
+    }
     run.grant = Some(RunGrant {
         graph_sha256: fingerprint,
         executable_sha256: executable_sha256.into(),
         granted_at_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(60 * 60 * 1000),
-        max_turns: max_turns as u8,
+        max_turns,
         turns_started: 0,
     });
     run.revision += 1;
@@ -4069,6 +4086,53 @@ mod tests {
                 "account_id":"chatgpt-web","model":"chatgpt-web/high","permission_profile":":read-only"})
         };
         json!({"id":id,"task_id":"task","role":role,"parents":parents,"x":0,"y":0,"state":"pending","route":route})
+    }
+
+    #[test]
+    fn granting_an_unchanged_run_again_keeps_its_unused_grant_and_changes_nothing() {
+        // A Coding Agent chat whose start failed before its turn asked for a grant every 1.5 s; each
+        // new one, only its times newer, rewrote the whole 22 MB store (2026-11-29).
+        let mut data = free_link_fixture(json!([
+            free_link_node("planner", "planner", &[]),
+            free_link_node("worker", "worker", &["planner"]),
+            free_link_node("reviewer", "reviewer", &["worker"])
+        ]));
+        let sha = "a".repeat(64);
+        let first = grant_run(&mut data, "qa", "run", 1, &sha, 1_000).unwrap();
+        let saved = serde_json::to_value(&data).unwrap();
+        let again = grant_run(&mut data, "qa", "run", first.revision, &sha, 2_500).unwrap();
+        assert_eq!(
+            again.grant, first.grant,
+            "the unused grant comes back as it was"
+        );
+        assert_eq!(again.revision, first.revision);
+        assert_eq!(
+            serde_json::to_value(&data).unwrap(),
+            saved,
+            "nothing for the store to save"
+        );
+        // Past the reuse window, for another build, or once a turn started: a new grant.
+        let late = 1_000 + GRANT_REUSE_MS;
+        let renewed =
+            grant_run(&mut data.clone(), "qa", "run", first.revision, &sha, late).unwrap();
+        assert_eq!(renewed.grant.as_ref().unwrap().granted_at_ms, late);
+        assert_eq!(renewed.revision, first.revision + 1);
+        let other = "b".repeat(64);
+        let rebuilt = grant_run(
+            &mut data.clone(),
+            "qa",
+            "run",
+            first.revision,
+            &other,
+            2_500,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.grant.as_ref().unwrap().executable_sha256, other);
+        let mut used = data.clone();
+        used.ao_runs[0].grant.as_mut().unwrap().turns_started = 1;
+        let fresh = grant_run(&mut used, "qa", "run", first.revision, &sha, 2_500).unwrap();
+        let fresh = fresh.grant.unwrap();
+        assert_eq!((fresh.turns_started, fresh.granted_at_ms), (0, 2_500));
     }
 
     #[test]
