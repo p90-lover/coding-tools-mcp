@@ -223,32 +223,12 @@ const fullAccessOnly = (agent) => `${FULL_ACCESS_REASONS[agent]
 // own models are listed beside CPA's once it is signed in on the Antigravity page; until then its
 // catalog is empty (see models()), never an error that would hide CPA's.
 const CPA_ONLY_AGENTS = new Set(["claude-code", "opencode"]);
-// CPA's Antigravity models (its Gemini, Claude and GPT-OSS ones) are offered to no agent harness
-// but agy, by the user's choice (2026-11-29, "use agy safely"). Google refuses them from agent
-// harnesses and reports it as quota: in Coding Agent, 58 harness requests on gemini-4-argon-high
-// all came back 429 RESOURCE_EXHAUSTED "check quota" on two accounts, while the same model answered
-// a tiny request and a ~120k-character neutral one. Google has also said that proxying Antigravity
-// sign-ins or wrapping it in a third-party agent loop can get the accounts suspended, so requests
-// are not disguised to get past it (CPA's prompt rewrite is not extended for this). agy runs them
-// on its own Google sign-in; the app's own direct CPA calls (the command reviewer, goal checks, chat
-// names), which send plain prompts of their own, keep them. History: hidden from Claude Code
-// 2026-10-22, offered to every harness again 2026-11-08.
-const ANTIGRAVITY_HARNESS_NOTE = "Antigravity models run only in the agy chat (the Antigravity harness, on its own Google sign-in): "
-  + "Google refuses them from other agent harnesses (it reports \"quota exhausted\") and can suspend the accounts";
-/** Whether a CPA model's capability names Antigravity as the upstream that serves it. */
-const antigravityServed = (capability) => /antigravity/i.test(String(capability?.provider ?? ""));
-/** Whether `agent` (an AO agent id, or "codex-native") is kept off the CPA model `capability` describes. */
-const antigravityRefused = (agent, capability) => agent !== "agy" && antigravityServed(capability);
-/** The refusal of an Antigravity model on another harness, said so a person can act on it. */
-const antigravityRefusal = (model, who = "", fix = "Choose another model") =>
-  `${who ? `${who}: ` : ""}${model} can't run on this harness. ${ANTIGRAVITY_HARNESS_NOTE}. ${fix}.`;
-/** The CPA models `refused(id)` keeps off a harness, each with the reason, or null when there is none. */
-function withheldNotes(catalog, refused) {
-  const ids = (catalog?.models ?? []).filter(id => !id.startsWith("chatgpt-web/") && refused(id));
-  return ids.length ? Object.fromEntries(ids.map(id => [id, ANTIGRAVITY_HARNESS_NOTE])) : null;
-}
-/** `notes` (model -> why) without the models `drop` has. */
-const withoutKeys = (notes, drop) => notes ? Object.fromEntries(Object.entries(notes).filter(([id]) => !Object.hasOwn(drop, id))) : notes;
+// Antigravity's models (Gemini and Claude) are offered to every harness like every other CPA model,
+// by the user's choice (2026-11-08, again 2026-11-29: "remove the agy limit"). They were hidden from
+// Claude Code from 2026-10-22, and from every harness but agy in 0.8.175 (2026-11-29). Google may
+// refuse them from an agent harness and report it as "quota exhausted" (58 such requests on
+// gemini-4-argon-high did, 2026-11-29), and has said proxied Antigravity sign-ins can get accounts
+// suspended: the user's risk to take. Requests are never disguised to get past a refusal.
 const webModel = (model) => WEB_TIERS.includes(model) || LUNA_TIERS.includes(model) || NAMED_WEB_MODELS.includes(model);
 const EFFORT_RANK = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 /**
@@ -407,7 +387,7 @@ function refusedReason(error) {
 // One distinctive phrase of each refusal aoLaunchArgs throws, not "Launch failed:" as a whole: a
 // launch that timed out is what "Retry automatically" is for.
 // "Antigravity asks for approval in its own terminal" is how a card saved before 0.8.137 says it.
-const ROUTE_REFUSED = /cannot honor the saved permission tuple|can't use the CPA model|Choose Full access, the only mode it runs in|Antigravity asks for approval in its own terminal|Choose a supported CPA reasoning level|Antigravity models run only in the agy chat/i;
+const ROUTE_REFUSED = /cannot honor the saved permission tuple|can't use the CPA model|Choose Full access, the only mode it runs in|Antigravity asks for approval in its own terminal|Choose a supported CPA reasoning level/i;
 /**
  * AO could not run the agent's program at all: its version probe failed ("chat driver incompatible:
  * read Codex version: exit status 1", CHAT_DRIVER_INCOMPATIBLE). The program is missing, broken or
@@ -839,12 +819,6 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
     // could only print its tool calls as text. agy picks its own thinking level.
     const verbatim = Boolean(viaCpa) && (agent === "agy" || verbatimModel(viaCpa));
     const baseModel = viaCpa?.replace(/\((?:\d+|none|auto|minimal|low|medium|high|xhigh|max|ultra)\)$/i, "");
-    // An Antigravity model on any agent but agy is refused before AO starts anything (ROUTE_REFUSED,
-    // so no automatic retry), judged from what CPA last reported serving it. The send's check
-    // (antigravityRouteModel) reads CPA's list first; this catches a launch that skipped it.
-    if (viaCpa && antigravityRefused(agent, knownModels[baseModel]?.capability)) {
-      throw new Error(antigravityRefusal(baseModel, node.settings?.name || "This card"));
-    }
     // A model saved with a level in its name ("…(high)", an older chat) is that effort unless one is picked.
     const savedLevel = viaCpa?.match(/\((none|minimal|low|medium|high|xhigh|max|ultra)\)$/i)?.[1]?.toLowerCase();
     if (!effort && savedLevel && node.route.effort !== "auto") effort = savedLevel;
@@ -1907,33 +1881,23 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
         const cpaLimit = catalog?.capabilities[item.id]?.contextLimit;
         return [item.id, modelCapabilities(agent, item.id, item.contextLimit || !cpaLimit ? item : { ...item, contextLimit: cpaLimit })];
       }));
-      // Antigravity's models are not offered to any agent but agy (ANTIGRAVITY_HARNESS_NOTE): each is
-      // marked unavailable with the reason, and `withheld` gives the pickers the note once.
-      const refused = id => antigravityRefused(agent, catalog?.capabilities[id]);
-      const cpa = !catalog ? [] : catalog.models.filter(id => !id.startsWith("chatgpt-web/") && !refused(id)).map(id => {
+      const cpa = !catalog ? [] : catalog.models.filter(id => !id.startsWith("chatgpt-web/")).map(id => {
         const routed = `${CPA_MODEL_PREFIX}${id}`;
         capabilities[routed] = modelCapabilities(agent, id, catalog.capabilities[id], true);
         return routed;
       });
-      const routedNotes = notes => notes && Object.keys(notes).length
-        ? Object.fromEntries(Object.entries(notes).map(([id, why]) => [`${CPA_MODEL_PREFIX}${id}`, why])) : null;
-      const withheld = withheldNotes(catalog, refused);
-      const unavailable = routedNotes(withheld ? { ...catalog?.unavailable, ...withheld } : catalog?.unavailable);
-      const held = routedNotes(withheld ? withoutKeys(catalog?.held, withheld) : catalog?.held);
+      const routedNotes = notes => notes ? Object.fromEntries(Object.entries(notes).map(([id, why]) => [`${CPA_MODEL_PREFIX}${id}`, why])) : null;
+      const unavailable = routedNotes(catalog?.unavailable);
+      const held = routedNotes(catalog?.held);
       return { ok: true, harness, models: [...new Set([...items.map(item => item.id), ...cpa])], capabilities,
-        ...(unavailable ? { unavailable } : {}), ...(held ? { held } : {}), ...(withheld ? { withheld: ANTIGRAVITY_HARNESS_NOTE } : {}),
-        ...(catalog?.stale ? { stale: true } : {}) };
+        ...(unavailable ? { unavailable } : {}), ...(held ? { held } : {}), ...(catalog?.stale ? { stale: true } : {}) };
     }
     if (harness === "codex-native") {
-      // Native Codex runs WebGPT through the bridge and every CPA model through the shared pool, but
-      // Antigravity's: Codex's agent loop is a third-party harness too (ANTIGRAVITY_HARNESS_NOTE).
+      // Native Codex runs WebGPT through the bridge and every CPA model through the shared pool.
       // Without CPA it still offers WebGPT.
       let pool = { models: [], capabilities: {} };
       try { pool = await models(); } catch {}
-      const refused = id => antigravityRefused(harness, pool.capabilities?.[id]);
-      const cpa = pool.models.filter(id => !id.startsWith("chatgpt-web/") && !refused(id));
-      const withheld = withheldNotes(pool, refused);
-      const held = withheld ? withoutKeys(pool.held, withheld) : pool.held;
+      const cpa = pool.models.filter(id => !id.startsWith("chatgpt-web/"));
       const web = await webWindow();
       // Only ChatGPT's own effort tiers are offered. Luna and Think exist only on Free/Go accounts
       // without the effort picker, and there the bridge already runs these tiers as Luna (Instant,
@@ -1941,8 +1905,7 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
       return { ok: true, harness, models: [...WEB_TIERS, ...cpa],
         capabilities: Object.fromEntries([...(web ? WEB_TIERS.map(id => [id, web]) : []),
           ...cpa.map(id => [id, pool.capabilities[id]]).filter(([, value]) => value)]),
-        ...(held && Object.keys(held).length ? { held } : {}),
-        ...(withheld ? { unavailable: withheld, withheld: ANTIGRAVITY_HARNESS_NOTE } : {}), ...(pool.stale ? { stale: true } : {}) };
+        ...(pool.held ? { held: pool.held } : {}), ...(pool.stale ? { stale: true } : {}) };
     }
     return cachedCpaCatalog();
   }
@@ -3032,10 +2995,6 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
    * fix. An unreadable catalog never blocks a send; the launch check stays the backstop.
    */
   async function unlistedModel(workspaceId, route, who = "") {
-    // An Antigravity model on another harness is refused as the send starts, with the reason.
-    const refused = await antigravityRouteModel(route);
-    if (refused) return antigravityRefusal(refused, who,
-      who ? "Choose another model for it in Team settings, then send again" : "Choose another model, or move this chat to Antigravity, then send again");
     if (!route?.model || !String(route.harness_id || "").startsWith("ao:")) return null;
     const base = route.model.replace(/\((?:\d+|none|auto|minimal|low|medium|high|xhigh|max|ultra)\)$/i, "");
     // A CPA model is judged by CPA's own list: an agent's catalog falls back to the agent's models
@@ -3055,28 +3014,6 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
     const why = (viaCpa ? catalog.unavailable?.[base.slice(CPA_MODEL_PREFIX.length)] ?? catalog.unavailable?.[route.model.slice(CPA_MODEL_PREFIX.length)] : null);
     if (why) return `${who ? who + ": " : ""}${route.model.replace(/^cpa\//, "")} is not offered right now: ${why}${who ? " in Team settings" : ""}, then send again.`;
     return `${who ? who + ": " : ""}${route.model.replace(/^cpa\//, "")} is not offered right now. It was renamed, or no account is signed in for it. Choose another model${who ? " in Team settings" : ""}, then send again.`;
-  }
-  /**
-   * The CPA model `route` would run that its harness is kept off, or null: one Antigravity serves, on
-   * any harness but agy (ANTIGRAVITY_HARNESS_NOTE), an AO agent's "cpa/<model>" or Native Codex's
-   * pool model alike. Judged from CPA's own list (the launch catalog, served stale while it
-   * revalidates), else from what CPA last reported; a model neither names lets the launch go ahead,
-   * so the launch's own check (aoLaunchArgs) stays the backstop.
-   */
-  async function antigravityRouteModel(route) {
-    const harness = String(route?.harness_id ?? "");
-    const agent = harness === "codex-native" ? harness : harness.startsWith("ao:") ? harness.slice(3) : null;
-    const model = String(route?.model ?? "");
-    if (!agent || agent === "agy" || !model) return null;
-    // Native Codex names a pool model bare (workerRoute); an AO agent as "cpa/<model>".
-    const id = agent === "codex-native"
-      ? (route.provider_id === "cliproxyapi-antigravity" && !webModel(model) ? model : null)
-      : (model.startsWith(CPA_MODEL_PREFIX) ? model.slice(CPA_MODEL_PREFIX.length) : null);
-    if (!id) return null;
-    const base = id.replace(/\((?:\d+|none|auto|minimal|low|medium|high|xhigh|max|ultra)\)$/i, "");
-    const catalog = await launchModels({}).catch(() => null);
-    const capability = catalog?.capabilities?.[id] ?? catalog?.capabilities?.[base] ?? knownModels[base]?.capability;
-    return antigravityRefused(agent, capability) ? base : null;
   }
   function missingModelNotice(team) {
     const invalid = Array.isArray(team?.nodes) ? team.nodes.find(node => !node.route?.model || node.route.model === "default") : null;
@@ -3616,10 +3553,6 @@ function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runRea
       }
       const catalog = await models();
       if (!catalog.models.includes(route.model)) throw new Error("Exact AO worker model is absent from CPA catalog");
-      // Codex's agent loop is a harness Google refuses Antigravity's models from (ANTIGRAVITY_HARNESS_NOTE).
-      if (antigravityRefused("codex-native", catalog.capabilities?.[route.model])) {
-        throw new Error(antigravityRefusal(route.model, node.settings?.name || "This card"));
-      }
     } else if (!["planner", "approver", "worker", "review_split", "sub_reviewer", "reviewer"].includes(node.role)
       || route.harness_id !== "codex-native" || route.provider_id !== "chatgpt-web"
       || !webModel(route.model)) {
@@ -4585,7 +4518,9 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     // packages named tsc and biome when the project has none installed.
     /^(?:npx\s+)?(?:eslint|vitest|jest|prettier\s+--check)(?:\s+[\w./*:=-]+)*$/i,
     /^(?:tsc|biome\s+(?:check|lint))(?:\s+[\w./*:=-]+)*$/i,
-    /^(?:python3?\s+-m\s+)?(?:pytest|mypy|ruff\s+check)(?:\s+[\w./:=-]+)*$/i,
+    // The project's own virtualenv counts as its python (seen live 2026-11-26: `./.venv/Scripts/python.exe
+    // -m pytest tests/x.py -q` went to the paid reviewer in every chat of a Python project).
+    /^(?:(?:python3?|py|(?:\.[\\/])?\.?venv[\\/](?:Scripts|bin)[\\/]python3?(?:\.exe)?)\s+-m\s+)?(?:pytest|mypy|ruff\s+check)(?:\s+[\w./:=-]+)*$/i,
     /^(?:node|npm|pnpm|yarn|python3?|py|pip3?|uv|git|tsc|go|cargo|rustc)(?:\.cmd|\.exe)?\s+(?:--version|-v|-V|version)$/i,
     /^git\s+(?:status|diff|log|show|branch|rev-parse)(?:\s+[\w./:=-]+)*$/i,
     // Where the shell is: prints the current folder and changes nothing (cmd's bare `cd` included).
@@ -4639,7 +4574,15 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     "cd", "chdir", "set-location", "sl", "push-location", "pushd", "pop-location", "popd", "try", "catch", "finally",
     // What runs on this machine and which ports listen: status reads that change nothing.
     "get-process", "gps", "ps", "get-nettcpconnection", "netstat", "tasklist", "get-ciminstance", "get-service", "get-psdrive",
-    "get-date", "get-command", "start-sleep", "sleep", "foreach-object", "group-object", "select-xml", "foreach"]);
+    "get-date", "get-command", "start-sleep", "sleep", "foreach-object", "group-object", "select-xml", "foreach",
+    // Text filters bash agents pipe output through (seen live 2026-11-26); find and sed are judged by
+    // their options (see FIND_ACTIONS and SED_PRINT).
+    "tr", "cut", "uniq", "basename", "dirname", "find", "sed"]);
+  // find's actions that delete, run a program or write a file; any other find only lists.
+  const FIND_ACTIONS = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/i;
+  // sed only printing lines: `sed -n '120,160p' file`, `sed -n '9984,$p' log`, `sed -n '/error/p' log`. Any
+  // other script can write a file (w) or run a command (e).
+  const SED_PRINT = /^(?:\d+|\$|\/[^/]*\/)(?:,(?:\d+|\$|\/[^/]*\/))?p$/;
   // Methods a read may call on what it read: dates, strings, comparisons. Nothing that deletes,
   // writes, starts or stops.
   const SAFE_METHODS = new Set(["addhours", "addminutes", "adddays", "addseconds", "addmilliseconds", "tostring", "trim", "trimstart",
@@ -4681,8 +4624,102 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     }
     return destinations > 0;
   }
+  // GitHub reads through the GitHub CLI, as `git log` reads the repository (seen live 2026-11-26:
+  // `gh pr list`, `gh run list`, `gh api repos/<owner>/<repo>/contents/<dir> --jq …` each waited for a
+  // paid review before a release). Only listing and viewing verbs; `gh api` only as a GET with no body.
+  const GH_READS = { pr: ["list", "view", "status", "checks", "diff"], issue: ["list", "view", "status"], run: ["list", "view", "watch"],
+    release: ["list", "view"], repo: ["view", "list"], workflow: ["list", "view"], auth: ["status"], label: ["list"], cache: ["list"],
+    search: ["repos", "issues", "prs", "code", "commits"] };
+  const GH_API_FLAGS = new Set(["--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"]);
+  const GH_API_VALUES = new Set(["-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview"]);
+  /** Whether one gh command (its words, quoted values read back through `value`) only reads GitHub. */
+  function ghRead(tokens, value) {
+    const [, group, verb] = tokens.map((token) => value(token));
+    if (group === "api") {
+      let endpoints = 0;
+      for (let at = 2; at < tokens.length; at += 1) {
+        const token = value(tokens[at]);
+        if (GH_API_FLAGS.has(token)) continue;
+        if (GH_API_VALUES.has(token) || token === "-X" || token === "--method") {
+          const next = value(tokens[at += 1] ?? "");
+          if (!next || ((token === "-X" || token === "--method") && !/^get$/i.test(next))) return false;
+          continue;
+        }
+        // Fields (-f, -F, --field, --raw-field, --input) turn the call into a write; graphql can mutate.
+        if (token.startsWith("-") || /:\/\/|^graphql$/i.test(token)) return false;
+        endpoints += 1;
+      }
+      return endpoints === 1;
+    }
+    if (!Object.hasOwn(GH_READS, group ?? "") || !GH_READS[group].includes(verb)) return false;
+    // --web opens a browser (view's -w too; run list's -w is its workflow).
+    return !tokens.slice(3).some((token) => value(token) === "--web" || (verb === "view" && value(token) === "-w"));
+  }
   // git's read-only subcommands; any other (checkout, reset, commit, push, clean…) still goes to review.
-  const GIT_READS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "cat-file", "describe", "shortlog", "grep"]);
+  const GIT_READS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "cat-file", "describe", "shortlog", "grep",
+    // Seen live (2026-11-26): agents check a release with these before they push; each only prints.
+    "ls-remote", "diff-tree", "merge-base", "for-each-ref", "rev-list", "ls-tree", "show-ref", "name-rev", "cherry", "range-diff",
+    "count-objects", "check-ignore", "check-attr", "show-branch", "whatchanged", "version"]);
+  // Subcommands that also write, read only in their listing forms: `git branch --show-current`, `git
+  // remote -v`, `git worktree list`, `git config --get x`, `git stash list`, `git tag -l`. Each is given
+  // the words after the subcommand.
+  const GIT_LIST_FLAGS = new Set(["--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current", "--no-color",
+    "--color", "--no-column", "--porcelain", "-z", "--ignore-case", "-i"]);
+  const GIT_LIST_VALUE_FLAGS = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at"]);
+  /** Whether `rest` only lists: known flags, a filter option with its value, patterns only after --list. */
+  function gitListing(rest, { patterns = false } = {}) {
+    const listing = patterns || rest.some((token) => token === "--list" || token === "-l");
+    for (let at = 0; at < rest.length; at += 1) {
+      const token = rest[at];
+      if (GIT_LIST_FLAGS.has(token) || /^--(?:sort|format)=/.test(token) || /^-n\d*$/.test(token)) continue;
+      if (GIT_LIST_VALUE_FLAGS.has(token) && rest[at + 1] && !rest[at + 1].startsWith("-")) { at += 1; continue; }
+      if (/^--(?:contains|no-contains|merged|no-merged|points-at)=/.test(token)) continue;
+      if (listing && !token.startsWith("-")) continue;
+      return false;
+    }
+    return true;
+  }
+  const GIT_LISTS = {
+    branch: (rest) => gitListing(rest),
+    tag: (rest) => gitListing(rest),
+    worktree: (rest) => rest[0] === "list" && gitListing(rest.slice(1)),
+    stash: (rest) => ["list", "show"].includes(rest[0]),
+    remote: (rest) => rest.length === 0 || (rest.length === 1 && /^(?:-v|--verbose)$/.test(rest[0]))
+      || (["get-url", "show"].includes(rest[0]) && rest.slice(1).every((token) => !token.startsWith("-") || /^--(?:all|push)$|^-n$/.test(token))),
+    // Reads a value; never --add, --unset, --edit (opens an editor) or a bare `key value` (sets it).
+    config: (rest) => rest.some((token) => /^(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l)$/.test(token))
+      && rest.every((token) => !token.startsWith("-") || /^(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l|--show-origin|--show-scope|--name-only|--null|-z|--global|--local|--system|--worktree|--includes|--no-includes|--type=\w+|--default=.*)$/.test(token)),
+    reflog: (rest) => !["expire", "delete"].includes(rest[0]),
+  };
+  // .NET statics a read may use, by type (with System. left off) and member, in lower case: each only
+  // computes or reads, the way a read verb does. A path one is given is checked like any other.
+  // Seen live (2026-11-26): [math]::Round, [IO.File]::Exists, [regex]::Escape in 92 PowerShell requests
+  // that went to the paid reviewer.
+  // None yet, so every static still goes to review. One added here must only compute or read: never
+  // [Diagnostics.Process]::Start (runs a program), [Environment]::GetEnvironmentVariable (prints a
+  // key) or [IO.Directory]::CreateDirectory (a write the write rules don't see). Example entry:
+  // ["math", new Set(["round", "floor", "min", "max"])].
+  const NATIVE_STATICS = new Map([]);
+  // Casts that only convert a value: `[int]$x`, `[datetime]'2026-11-26'`.
+  const NATIVE_CASTS = /^(?:int|int32|int64|long|double|decimal|bool|string|datetime|timespan|char|byte)$/i;
+  /**
+   * `bare` (quotes set aside) with casts, NATIVE_STATICS members and indexing read as the values they
+   * give: `$x[0]` and `$x[$i]` as `$x` (and `$i`), `[math]::Round(` as the member `.Round(`, `[int]$x`
+   * as `$x`; commas spaced so each value is its own word. Null when a static or type is not one of those.
+   */
+  function withPlainValues(bare) {
+    let text = bare.replace(/,/g, " , ")
+      .replace(/([\w)\]])\[\s*(-?\d+|\$[A-Za-z_]\w*)\s*(?:\.\.\s*(-?\d+|\$[A-Za-z_]\w*)\s*)?\]/g, (_, before, from, to) => `${before} ${from}${to ? ` ${to}` : ""} `);
+    let unknown = false;
+    text = text.replace(/\[(?:System\.)?([A-Za-z_][\w.]*)\]::([A-Za-z_]\w*)/gi, (match, type, member) => {
+      if (!NATIVE_STATICS.get(type.toLowerCase())?.has(member.toLowerCase())) unknown = true;
+      return ` .${member}`;
+    }).replace(/\[([A-Za-z_][\w.]*)\]/g, (match, type) => {
+      if (!NATIVE_CASTS.test(type)) unknown = true;
+      return " ";
+    });
+    return unknown ? null : text;
+  }
   // The pipeline's own item and fixed values: no other variable (one could hold anything, and $env:
   // holds the app's keys).
   const INSPECTION_VARIABLE = /^\$(?:_|PSItem|\?|true|false|null)(?:\.[A-Za-z_]\w*)*$/i;
@@ -4761,13 +4798,48 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     }
     return quote ? null : out;
   }
+  // Environment a command sets up for its own process before the real work, seen live (2026-11-26) in
+  // most PowerShell requests: `$env:GH_NO_UPDATE_NOTIFIER='1'; $env:TEMP='G:\aiTemp'; gh pr list`, and
+  // bash's `export TEMP=… TMPDIR=…`. Only these names, which change no program that runs: never PATH,
+  // NODE_OPTIONS, a pager or editor, GIT_*, a proxy or a token. Clearing any variable (to '' or $null)
+  // restores a default, so it is harmless too.
+  const ENV_SETUP_NAMES = new Set(["temp", "tmp", "tmpdir", "no_color", "force_color", "term", "columns", "lang", "lc_all", "pythonioencoding",
+    "pythonutf8", "pythondontwritebytecode", "node_disable_compile_cache", "git_terminal_prompt", "gh_no_update_notifier",
+    "gh_no_extension_update_notifier", "gh_prompt_disabled", "gitnexus_no_update_check", "npm_config_update_notifier", "ci"]);
+  const ENV_VALUE = String.raw`(?:'[^']*'|"[^"$\x60]*"|\$null|\$env:[A-Za-z_]\w*|\$\{?[A-Za-z_]\w*\}?|"\$\{?[A-Za-z_]\w*\}?"|[^\s;|&<>"'\x60$(){}]*)`;
+  /** Whether setting `name` to `value` (as written) only sets up the command's own environment. */
+  function envSetup(name, value) {
+    if (/^(?:''|""|\$null|)$/i.test(value)) return true;
+    const from = /^"?\$(?:env:)?\{?([A-Za-z_]\w*)\}?"?$/i.exec(value)?.[1];
+    return ENV_SETUP_NAMES.has(name.toLowerCase()) && (!from || ENV_SETUP_NAMES.has(from.toLowerCase()));
+  }
+  /** `text` without the statements that only set up its environment (see ENV_SETUP_NAMES); others stay. */
+  function withoutEnvSetup(text) {
+    const pair = new RegExp(String.raw`([A-Za-z_]\w*)=(${ENV_VALUE})`, "g");
+    const pairsSetUp = (pairs) => [...pairs.matchAll(pair)].every((match) => envSetup(match[1], match[2]));
+    return text
+      .replace(new RegExp(String.raw`(^|[;\n{]|&&)(\s*)\$env:([A-Za-z_]\w*)\s*=\s*(${ENV_VALUE})\s*(?=[;\n}]|&&|$)`, "gi"),
+        (match, start, space, name, value) => envSetup(name, value) ? start + space : match)
+      .replace(new RegExp(String.raw`(^|[;\n]|&&)(\s*)export\s+((?:[A-Za-z_]\w*=${ENV_VALUE}\s*)+)(?=[;\n]|&&|$)`, "g"),
+        (match, start, space, pairs) => pairsSetUp(pairs) ? start + space : match)
+      // bash's `NAME=value command`: the prefix only, in capitals as environment names are written.
+      .replace(new RegExp(String.raw`(^|[;\n]|&&)(\s*)((?:[A-Z_][A-Z0-9_]*=${ENV_VALUE}\s+)+)(?=[A-Za-z.])`, "g"),
+        (match, start, space, pairs) => pairsSetUp(pairs) ? start + space : match);
+  }
   /**
    * Why `command` (run in `cwd`) is read-only inspection inside `folder` "Approve for me" may run, or null.
    * With `writes`, creating and changing files inside the folder counts too (the native reviewer's mode).
+   * `shell` is the request's own: "powershell", "bash", or null when the request does not say.
    */
-  function readOnlyInspection(command, folder, cwd = null, { writes = false } = {}) {
-    // Errors shown with the output (2>&1) or dropped (2>$null) write no file; any other redirect still fails.
-    let text = String(command ?? "").replace(/\s+[12]?>&[12](?=\s|;|\||$)|\s+2>\s*\$null\b/gi, "").trim();
+  function readOnlyInspection(command, folder, cwd = null, { writes = false, shell = null } = {}) {
+    // Errors shown with the output (2>&1) or output dropped (2>$null, >$null, bash's 2>/dev/null and
+    // &>/dev/null) write no file; any other redirect still fails.
+    // bash reads \" and \' outside quotes as plain characters, so its quotes are not where these rules
+    // see them: `echo a\" ; rm -rf src ; echo b\"` passed as one echo and ran rm. PowerShell has no
+    // backslash escapes, so only a request known to be PowerShell may carry them.
+    if (shell !== "powershell" && /\\["']/.test(String(command ?? ""))) return null;
+    let text = withoutEnvSetup(String(command ?? ""))
+      .replace(/\s+[12]?>&[12](?=\s|;|\||$)|\s+(?:[12*]|&)?>{1,2}\s*(?:\$null\b|\/dev\/null(?=\s|;|\||$))/gi, "").trim();
     let wrote = false;
     if (writes && folder && /[<>]/.test(text)) {
       const kept = withoutWriteRedirects(text, folder);
@@ -4781,25 +4853,29 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     text = text.split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).join("; ");
     // "&&" only chains (cd "<project>" && git diff); a lone "&" (call operator, background) still fails.
     text = text.replace(/\s*&&\s*/g, "; ");
-    // A catch block's "failed: $($_.Exception.Message)" only reads the pipeline item's properties: that
-    // one form of $( ) is read as the property itself; any other still fails below.
-    text = text.replace(/\$\(\s*(\$(?:_|PSItem)(?:\.[A-Za-z_]\w*)*)\s*\)/gi, "$1");
+    // A catch block's "failed: $($_.Exception.Message)" only reads the pipeline item's properties, and
+    // "pid: $($proc.Id -join ',')" a variable's: that form of $( ) is read as the variable itself (judged
+    // with the others below); any other still fails.
+    text = text.replace(/\$\(\s*(\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:\s+-join\s+'[^'$]*')?\s*\)/gi, "$1");
     if (!text || !folder || text.length > 1500 || /[`<>]|\$\(|@[({]|&/.test(text)) return null;
     if (cwd && !insideFolder(cwd, folder)) return null;
     // Quoted arguments are set aside (a path, a filter, a pattern); what is left must be plain words.
-    // A double-quoted one expands its variables: only the pipeline's item may appear there too
-    // ("$env:CPA_KEY" in quotes passed before and would have printed the key).
+    // A double-quoted one expands its variables, judged below (expansions): the pipeline's item and the
+    // command's own locals only ("$env:CPA_KEY" in quotes would print the key).
     // Each quoted value becomes ⟦n⟧ (its index), so a web command's quoted URL can be read back.
     if (text.includes("⟦")) return null;
-    const quoted = [];
-    let expands = false;
-    const bare = text.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => {
-      if (double !== undefined && /\$(?!_\b|PSItem\b)/i.test(double)) expands = true;
+    const quoted = [], doubled = [];
+    const written = text.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => {
       quoted.push(double ?? single);
+      doubled.push(double !== undefined);
       return ` ⟦${quoted.length - 1}⟧ `;
     });
+    // Casts, the NATIVE_STATICS members and indexing read as the values they give (withPlainValues).
+    const bare = withPlainValues(written);
+    if (bare === null) return null;
     const isQuoted = (word) => /^⟦\d+⟧$/.test(word);
-    const valueOf = (word) => isQuoted(word) ? quoted[Number(word.slice(1, -1))] : word;
+    const quotedAt = (word) => isQuoted(word) ? Number(word.slice(1, -1)) : -1;
+    const valueOf = (word) => isQuoted(word) ? quoted[quotedAt(word)] : word;
     // Variables this command sets itself (`$r = Invoke-WebRequest …`, `foreach ($f in …)`). Never the
     // environment's or PowerShell's own ($env:, $profile…).
     const locals = new Set([...bare.matchAll(/\$([A-Za-z_]\w*)\s*=(?!=)/g), ...bare.matchAll(/\bforeach\s*\(\s*\$([A-Za-z_]\w*)\s+in\b/gi)]
@@ -4810,35 +4886,110 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     // A local holding a literal (`$p = "<project>\x"`, `foreach ($f in "a","b")`) is that checked value; one
     // holding what a command printed may hold any path (review: `$p = Get-Content paths.txt; Get-Content
     // $p`), so it may be printed or read from, never passed to a command.
-    const statements = bare.split(/[;|{}()]/).map((statement) => statement.trim().split(/\s+/).filter(Boolean));
-    const derived = new Set();
-    const literalOnly = (rest) => rest.length > 0 && rest.join(" ").split(/\s*,\s*/).every((item) => isQuoted(item) || /^[\w.\\/:-]+$/.test(item));
+    // Each statement, and whether a pipe feeds it (a write fed by a pipe can take its path from it).
+    const pieces = bare.split(/([;|{}()])/);
+    const statements = [], piped = [];
+    for (let at = 0; at < pieces.length; at += 2) {
+      statements.push(pieces[at].trim().split(/\s+/).filter(Boolean));
+      piped.push(pieces[at - 1] === "|");
+    }
+    // What each local is set to: its right-hand words, once per assignment (foreach's list included).
+    const assignments = new Map();
     for (const tokens of statements) {
       const name = localName(tokens[0] ?? "");
-      if (name && locals.has(name) && (tokens[0].endsWith("=") || tokens[1] === "=")) {
-        if (!literalOnly(tokens.slice(tokens[0].endsWith("=") ? 1 : 2))) derived.add(name);
-      } else if (name && locals.has(name) && tokens[1]?.toLowerCase() === "in" && !literalOnly(tokens.slice(2))) derived.add(name);
+      if (!name || !locals.has(name)) continue;
+      const set = tokens[0].endsWith("=") || tokens[1] === "=" ? tokens.slice(tokens[0].endsWith("=") ? 1 : 2)
+        : tokens[1]?.toLowerCase() === "in" ? tokens.slice(2) : null;
+      if (set) assignments.set(name, [...assignments.get(name) ?? [], set]);
     }
+    // A double-quoted string's variables, judged with what the locals hold (expansions, by index):
+    // - a local set once to a literal is replaced by that value, so the path check sees the real path
+    //   ("$root\src" with $root = '<project>');
+    // - a local holding what a command printed marks the string `fromOutput`: it may be printed, never
+    //   passed to a command (as the bare local, see `derived`);
+    // - the pipeline's item, $?, $LASTEXITCODE and a local of several values leave it `dynamic`: fine
+    //   to read with, never a write's target;
+    // - anything else (the environment, $home, a drive's item as in "$c:file", "${env:KEY}") fails.
+    const derived = new Set();
+    const expansions = new Map();
+    const literalOnly = (rest) => rest.length > 0 && rest.join(" ").split(/\s*,\s*/)
+      .every((item) => (isQuoted(item) && !expansions.get(quotedAt(item))?.fromOutput) || /^[\w.\\/:-]+$/.test(item));
+    const singleLiteral = (name) => {
+      const sets = assignments.get(name) ?? [];
+      return sets.length === 1 && sets[0].length === 1 && !derived.has(name) ? sets[0][0] : null;
+    };
+    const expand = (index, depth = 0) => {
+      let fromOutput = false, dynamic = false, bad = false;
+      const value = quoted[index].replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*|\?)(:)?/g, (match, braced, plain, drive) => {
+        const name = (braced ?? plain).toLowerCase();
+        if (drive) { bad = true; return match; }
+        if (name === "?" || /^(?:_|psitem|lastexitcode)$/.test(name)) { dynamic = true; return match; }
+        if (!locals.has(name)) { bad = true; return match; }
+        if (derived.has(name)) { fromOutput = true; dynamic = true; return match; }
+        const literal = singleLiteral(name);
+        if (literal === null || depth > 3) { dynamic = true; return match; }
+        if (!isQuoted(literal)) return literal;
+        const inner = doubled[quotedAt(literal)] ? expand(quotedAt(literal), depth + 1) : { value: quoted[quotedAt(literal)] };
+        fromOutput ||= Boolean(inner.fromOutput); dynamic ||= Boolean(inner.dynamic); bad ||= Boolean(inner.bad);
+        return inner.value;
+      });
+      // A "$" no form above took ("${env:KEY}", "$(…)") is an expansion unseen.
+      if (/\$(?![A-Za-z_?])/.test(quoted[index].replace(/\$\{[A-Za-z_]\w*\}/g, ""))) bad = true;
+      return { value, fromOutput, dynamic, bad };
+    };
+    // Settled together: a local set to a string that expands a command's output holds that output too.
+    for (let round = 0, grew = true; grew && round < 8; round += 1) {
+      for (let index = 0; index < quoted.length; index += 1) if (doubled[index]) expansions.set(index, expand(index));
+      const before = derived.size;
+      for (const [name, sets] of assignments) if (sets.some((set) => !literalOnly(set))) derived.add(name);
+      grew = derived.size > before;
+    }
+    if ([...expansions.values()].some((expansion) => expansion.bad)) return null;
+    for (const [index, expansion] of expansions) quoted[index] = expansion.value;
     // Outside quotes: no assignment (but to a local), type literal or static .NET call
     // ([IO.File]::WriteAllText). A long option's value (--porcelain=v1) is no assignment.
     const unassigned = bare.replace(/\$[A-Za-z_]\w*\s*=(?!=)/g, " ").replace(/(^|\s)--?[\w-]+=/g, "$1");
-    if (expands || /["']/.test(bare) || /::|\[|=/.test(unassigned)) return null;
+    if (/["']/.test(bare) || /::|\[|=/.test(unassigned)) return null;
     // Methods only from the harmless few ((Get-Date).AddHours(-14), $_.Name.Trim()); .Delete(), .Kill()… fail.
-    for (const call of bare.matchAll(/[\w)\]]\s*\.\s*([A-Za-z_]\w*)\s*\(/g)) if (!SAFE_METHODS.has(call[1].toLowerCase())) return null;
+    // Judged as written: an accepted static ([math]::Max) is no method call; `$x[0].Delete()` still is.
+    for (const call of written.matchAll(/[\w)\]]\s*\.\s*([A-Za-z_]\w*)\s*\(/g)) if (!SAFE_METHODS.has(call[1].toLowerCase())) return null;
     const words = bare.split(/[\s;|{}()]+/).filter(Boolean);
     if (words.some((word) => word.includes("$") && !/^\$[A-Za-z_]\w*=?$/.test(word) && !INSPECTION_VARIABLE.test(word) && !localVariable(word))) return null;
     if (words.some((word) => /^\$[A-Za-z_]\w*=?$/.test(word) && !INSPECTION_VARIABLE.test(word) && !localVariable(word.replace(/=$/, "")))) return null;
     // `-Path:<value>` would carry a path past the check below.
     if (words.some((word) => /^-[\w-]+:/.test(word))) return null;
+    // Quoted values that are no path: a gh read's endpoint and --jq filter (see ghRead).
+    const notPaths = new Set();
     // Each statement starts with a read-only verb, a condition on the pipeline's item, or is a string
     // it prints (`{ 'missing' }`). `$local = <statement>` is judged by its statement.
-    for (let tokens of statements) {
+    for (let [at, tokens] of statements.entries()) {
+      let assigned = false;
       if (tokens[0] && localVariable(tokens[0]) && (tokens[0].endsWith("=") || tokens[1] === "=")) {
         tokens = tokens.slice(tokens[0].endsWith("=") ? 1 : 2);
+        assigned = true;
       } else if (tokens[0] && localVariable(tokens[0]) && tokens[1]?.toLowerCase() === "in") continue; // foreach's ($x in …)
-      // A command's output held in a local is never an argument (see `derived`).
-      if (tokens.slice(1).some((token) => derived.has(localName(token) ?? ""))) return null;
       const [first] = tokens;
+      // A command's output held in a local is never an argument (see `derived`), bare or in a string,
+      // but it may be printed: `Write-Output "mtime: $fix"`.
+      const printing = first && /^(?:write-output|echo|write-host)$/i.test(first);
+      if (!printing && tokens.slice(1).some((token) => derived.has(localName(token) ?? "") || expansions.get(quotedAt(token))?.fromOutput)) return null;
+      if (first && first.toLowerCase() === "gh") {
+        if (!ghRead(tokens, valueOf)) return null;
+        for (const token of tokens) if (isQuoted(token)) notPaths.add(quotedAt(token));
+        continue;
+      }
+      // tr reads only its input: its arguments are character sets ('\r', '[:upper:]'), never paths.
+      if (first && /^tr$/i.test(first)) for (const token of tokens) if (isQuoted(token)) notPaths.add(quotedAt(token));
+      if (first && /^find$/i.test(first) && tokens.slice(1).some((token) => FIND_ACTIONS.test(valueOf(token)))) return null;
+      if (first && /^sed$/i.test(first)) {
+        // -n and one printing script (SED_PRINT), then the files it reads (paths, checked below).
+        const args = tokens.slice(1);
+        const options = args.filter((token) => valueOf(token).startsWith("-")).map(valueOf);
+        const script = args.find((token) => !valueOf(token).startsWith("-"));
+        if (!options.includes("-n") || options.some((option) => !/^-(?:n|E|r)$/.test(option)) || !SED_PRINT.test(valueOf(script ?? ""))) return null;
+        if (isQuoted(script)) notPaths.add(quotedAt(script));
+        continue;
+      }
       if (first && WEB_READ_VERBS.has(first.toLowerCase())) {
         // A request to a service on this machine that sends and writes nothing.
         if (!loopbackRead(tokens, valueOf)) return null;
@@ -4855,9 +5006,15 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
         // -O/--open-files-in-pager and --ext-diff.
         let at = 1;
         while (tokens[at] === "--no-pager" || (tokens[at] === "-C" && tokens[at + 1])) at += tokens[at] === "-C" ? 2 : 1;
-        if (!tokens[at] || !GIT_READS.has(tokens[at].toLowerCase())) return null;
-        // --output writes a file; --no-index reads any file on the machine; --textconv runs a driver.
-        if (tokens.slice(at + 1).some((token) => /^(?:-O|--open-files-in-pager|--ext-diff|--output|--no-index|--textconv)/.test(token))) return null;
+        const sub = tokens[at]?.toLowerCase();
+        const rest = tokens.slice(at + 1);
+        // Own keys only: `git constructor` must not find Object's (an alias of any name can run a program).
+        if (!sub || !(GIT_READS.has(sub) || (Object.hasOwn(GIT_LISTS, sub) && GIT_LISTS[sub](rest.map(valueOf))))) return null;
+        // --output writes a file; --no-index reads any file on the machine; --textconv runs a driver;
+        // --upload-pack (ls-remote's -u) names a program to run; a transport with "::" (ext::) runs one too.
+        if (rest.some((token) => /^(?:-O|--open-files-in-pager|--ext-diff|--output|--no-index|--textconv|--upload-pack)/.test(valueOf(token))
+          || (sub === "ls-remote" && valueOf(token) === "-u"))) return null;
+        if (rest.some((token) => valueOf(token).includes("::"))) return null;
         continue;
       }
       // Options of these "readers" that start programs, write files or read what is hidden: rg's
@@ -4873,19 +5030,41 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
       // number or an operator or switch ((-14), -not).
       if (first && /^(?:\.[A-Za-z_]\w*|[-+]?\d+(?:\.\d+)?|-[A-Za-z]\w*)$/.test(first)) continue;
       if (writes && first && WRITE_VERBS.has(first.toLowerCase())) {
-        // A write names only places in the folder (checked below with every value) and none that steers agents.
-        // Its target holds no wildcard: PowerShell would expand it onto whatever matches.
+        // A write names only places in the folder (checked below with every value) and none that steers
+        // agents, so its target is a fixed value: never the pipeline's item or a command's output
+        // (`Get-Content list.txt | ForEach-Object { Set-Content $_ x }` wrote wherever the list said),
+        // and no wildcard: PowerShell would expand it onto whatever matches.
         if (writeTargets(tokens, valueOf).some((target) => /[*?[\]]/.test(String(target ?? "")))) return null;
+        const args = tokens.slice(1);
+        if (args.some((token) => (token.startsWith("$") && (!localVariable(token) || derived.has(localName(token))))
+          || expansions.get(quotedAt(token))?.dynamic)) return null;
+        // Fed by a pipe, Copy-Item, Move-Item, Rename-Item and New-Item take their paths from it
+        // (`Get-Content list.txt | Move-Item -Destination out` moved any file); Set-Content and
+        // Add-Content do too unless the path is given (`Get-ChildItem | Set-Content -Value x` rewrote
+        // every file listed, AGENTS.md included). Out-File and Tee-Object never do.
+        if (piped[at]) {
+          const verb = first.toLowerCase();
+          const named = args.some((token) => /^-(?:path|literalpath|pspath|filepath)$/i.test(token)) || (args[0] && !args[0].startsWith("-"));
+          if (!/^(?:out-file|tee-object|tee|set-content|add-content|ac)$/.test(verb)) return null;
+          if (/^(?:set-content|add-content|ac)$/.test(verb) && !named) return null;
+        }
         wrote = true;
         continue;
       }
       if (writes && first && QUIET_VERBS.has(first.toLowerCase())) continue;
-      if (first && !isQuoted(first) && !READ_VERBS.has(first.toLowerCase()) && !INSPECTION_VARIABLE.test(first) && !localVariable(first)) return null;
+      // A string or a variable starting a statement prints it in PowerShell (where anything after it is a
+      // parse error, so nothing runs), but in bash it runs it: `"./deploy.sh"`, `'npm' publish`, `$cmd`,
+      // `$_` (bash's last argument). Those passed as "inspection" before, in every shell. Now only a
+      // PowerShell request, or an assignment's value, may start that way.
+      const value = isQuoted(first ?? "") || INSPECTION_VARIABLE.test(first ?? "") || localVariable(first ?? "");
+      if (first && value && shell !== "powershell" && !assigned) return null;
+      if (first && !value && !READ_VERBS.has(first.toLowerCase())) return null;
     }
     // Paths stay inside the folder, an option's value (--git-dir=…) and a URL's host aside: a URL is
     // judged by loopbackRead.
     // A member name after a parenthesis (.AddHours, .Count) is no path; "..\x" or ".\x" still is.
-    const values = [...quoted, ...words.filter((word) => !isQuoted(word) && !word.startsWith("$") && !/^\.[A-Za-z_]\w*$/.test(word) && word !== "=")]
+    const values = [...quoted.filter((_, index) => !notPaths.has(index)),
+      ...words.filter((word) => !isQuoted(word) && !word.startsWith("$") && !/^\.[A-Za-z_]\w*$/.test(word) && word !== "=")]
       .map((value) => /^--?[\w-]+=/.test(value) ? value.slice(value.indexOf("=") + 1) : value)
       .filter((value) => !/^https?:\/\//i.test(value));
     if (!values.every((value) => insideFolder(value, folder))) return null;
@@ -4913,16 +5092,78 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     new RegExp(String.raw`^(?:powershell|pwsh)(?:\.exe)?(?:\s+-(?:NoProfile|NoLogo|NonInteractive|ExecutionPolicy\s+(?:Bypass|RemoteSigned|Unrestricted)))*\s+-File\s+${NATIVE_SCRIPT}((?:\s+${NATIVE_ARG})*)$`, "i"),
   ];
   const unquote = (value) => value.replace(/^(["'])([\s\S]*)\1$/, "$2");
+  /** The shell a command request runs in, from its agent's tool: "bash", "powershell", or null when unknown. */
+  const requestShell = (approval) => approval?.tool === "Bash" ? "bash" : approval?.tool === "PowerShell" ? "powershell" : null;
+  // rtk's own commands, which are not another program's: they stay as written and go to review.
+  const RTK_OWN = /^(?:init|gain|config|discover|learn|cc-economics|hook|verify|uninstall)\b/i;
+  /** `text` split at its top-level pipes (never inside quotes); null when a quote is left open. */
+  function pipeline(text) {
+    const parts = [];
+    let current = "", quote = null;
+    for (const char of text) {
+      if (quote) { if (char === quote) quote = null; current += char; continue; }
+      if (char === "\"" || char === "'") { quote = char; current += char; continue; }
+      if (char === "|") { parts.push(current.trim()); current = ""; continue; }
+      current += char;
+    }
+    return quote ? null : [...parts, current.trim()];
+  }
+  /**
+   * One step as the native reviewer judges it, written the way the rules read it:
+   * - rtk (the token-saving wrapper the agents' hook adds) only filters a command's output, so `rtk git
+   *   log` is `git log` and `rtk read x` is `Get-Content x` (seen live 2026-11-26 in most Bash requests);
+   * - in bash, a Git Bash drive path (/f/project) is that drive's (F:/project), ${name} is $name, and
+   *   `name=value` sets a local as PowerShell's `$name = value` does (lower case only: capitals are the
+   *   environment, judged by withoutEnvSetup, and *_proxy reroutes git and curl);
+   * - a routine command whose output goes only through filters (`npm test 2>&1 | tail -25`) is routine.
+   */
+  function nativeStep(step, bash) {
+    let text = step;
+    if (bash) {
+      text = text.replace(/(^|[\s"'=(])\/([a-zA-Z])(?=[\\/"'\s]|$)/g, (_, before, drive) => `${before}${drive.toUpperCase()}:`)
+        .replace(/\$\{([A-Za-z_]\w*)\}/g, "$$$1");
+      // A bash loop over fixed words is PowerShell's foreach over those values (`for t in a b; do …; done`):
+      // its variable holds one of several literals, fine to read with and never a write's target.
+      const loop = /^for\s+([A-Za-z_]\w*)\s+in\s+(.+)$/.exec(text);
+      if (loop) {
+        const items = loop[2].match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+        return `foreach ($${loop[1]} in ${items.map((item) => /^["']/.test(item) || /[$\x60(){}<>|&]/.test(item) ? item : `'${item}'`).join(", ")})`;
+      }
+      text = text.replace(/^do\s+/, "").replace(/^done\b/, "Write-Output");
+    }
+    // Never an option after rtk (`rtk -c …` would read as an operator fragment): that stays as written.
+    const rtk = /^rtk\s+([^\s-]\S*)([\s\S]*)$/i.exec(text);
+    if (rtk && !RTK_OWN.test(rtk[1])) {
+      text = /^read$/i.test(rtk[1]) ? `Get-Content${rtk[2]}` : /^proxy$/i.test(rtk[1]) ? rtk[2].trim() : `${rtk[1]}${rtk[2]}`;
+    }
+    if (bash) {
+      const local = /^([a-z_][a-z0-9_]*)=((?:'[^']*'|"[^"]*"|[^\s;|&<>"'\x60$(){}]+)?)$/.exec(text);
+      // A bare value is quoted: PowerShell would run `$x = word` as a command, bash only stores it.
+      if (local && !/_proxy$/.test(local[1])) text = `$${local[1]} = ${/^["']/.test(local[2]) ? local[2] : `'${local[2]}'`}`;
+    }
+    const parts = pipeline(text);
+    if (parts && parts.length > 1) {
+      const head = parts[0].replace(/\s+[12]?>&[12]$|\s+(?:[12*]|&)?>\s*(?:\$null|\/dev\/null)$/i, "");
+      if (routineCommand(head)) return ["Write-Output", ...parts.slice(1)].join(" | ");
+    }
+    return routineCommand(text) ? "Write-Output" : text;
+  }
   /**
    * Why the native reviewer clears `command` (run in `cwd`, inside `folder`), or null to leave it to
    * the quota reviewers. Async: it reads the scripts the command runs, within NATIVE_REVIEW_BUDGET_MS.
    */
-  async function nativeCommandReview(command, folder, cwd = null, { files = fs.promises, budgetMs = NATIVE_REVIEW_BUDGET_MS } = {}) {
+  async function nativeCommandReview(command, folder, cwd = null, { files = fs.promises, budgetMs = NATIVE_REVIEW_BUDGET_MS, shell = null } = {}) {
     if (!folder || (cwd && !insideFolder(cwd, folder))) return null;
     const deadline = now() + budgetMs;
     const checked = [], seen = new Set();
-    async function review(text, depth) {
+    // The request's own shell ("bash", "powershell" or null when unknown): bash's words (drive paths,
+    // locals) only for the agent's Bash tool. The scripts it runs are PowerShell (.ps1).
+    async function review(text, depth, within = shell) {
+      const bash = within === "bash";
       if (requestDenial(text)) return false;
+      // bash reads \" and \' outside quotes as plain characters, so its quotes are not where these
+      // rules see them (see readOnlyInspection).
+      if (within !== "powershell" && /\\["']/.test(text)) return false;
       // Each step on its own: a script it runs is set aside to read, a routine project command is
       // cleared; what is left must be inspection or writes inside the folder, judged as one text so
       // its variables and blocks keep their meaning.
@@ -4943,15 +5184,15 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
             if (/^&/.test(step) && !/^(?:\.{1,2}[\\/]|[a-z]:[\\/]|[\\/])/i.test(script)) return false;
             scripts.push(script);
             steps.push("Write-Output");
-          } else steps.push(routineCommand(step) ? "Write-Output" : step);
+          } else steps.push(nativeStep(step, bash));
         }
       }
       const rest = steps.filter((step) => step !== "Write-Output");
-      if (rest.length && !readOnlyInspection(steps.join("; "), folder, cwd, { writes: true })) return false;
+      if (rest.length && !readOnlyInspection(steps.join("; "), folder, cwd, { writes: true, shell: within })) return false;
       // A script is read here before the command runs: a step of the same command that writes could
       // replace it in between (`Set-Content x.ps1 '…'; & .\x.ps1`), so a command that runs a script
       // may otherwise only read.
-      if (scripts.length && rest.length && !readOnlyInspection(rest.join("; "), folder, cwd)) return false;
+      if (scripts.length && rest.length && !readOnlyInspection(rest.join("; "), folder, cwd, { shell: within })) return false;
       for (const script of scripts) {
         const file = path.resolve(cwd || folder, script);
         const key = file.toLowerCase();
@@ -4964,7 +5205,7 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
         const body = String(await files.readFile(file, "utf8").catch(() => "")).replace(/^﻿/, "");
         if (!body.trim()) return false;
         checked.push(path.relative(folder, file) || path.basename(file));
-        if (!await review(body, depth + 1)) return false;
+        if (!await review(body, depth + 1, "powershell")) return false;
       }
       return true;
     }
@@ -6262,12 +6503,13 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
           : !ssh && approval.kind === "command" && !/^mcp__/.test(String(approval.tool ?? "")) && routineCommand(approval.command)
             ? { action: "allow", actor: "safety_rules", reason_code: "routine_command", reason: routineCommand(approval.command) }
             : !ssh && approval.kind === "command" && !/^mcp__/.test(String(approval.tool ?? ""))
-              && readOnlyInspection(approval.command, await requestFolder(approval, mission), approval.cwd)
+              && readOnlyInspection(approval.command, await requestFolder(approval, mission), approval.cwd, { shell: requestShell(approval) })
             ? { action: "allow", actor: "safety_rules", reason_code: "read_only_inspection", reason: "Read-only inspection inside the workspace folder" }
             // The native reviewer: writes inside the folder and the scripts a command runs, read and
             // judged here with no model, so no quota (nativeCommandReview).
             : !ssh && approval.kind === "command" && !/^mcp__/.test(String(approval.tool ?? ""))
-              && (native = await nativeCommandReview(approval.command, await requestFolder(approval, mission), approval.cwd))
+              && (native = await nativeCommandReview(approval.command, await requestFolder(approval, mission), approval.cwd,
+                { shell: requestShell(approval) }))
             ? { action: "allow", actor: "safety_rules", reason_code: "native_review", reason: native }
             // Unresolved, so it waits for the person: a plain "ask" is answered for them after AUTO_ANSWER_MS.
             : !judges && denialStreak(approval.thread_id) >= REVIEW_DENIAL_STREAK
@@ -11592,14 +11834,6 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
       { id: "subagent", role: "worker", route, settings: { name } }, true, windowed ? windowLimit(route) : null);
   };
   /**
-   * Why a subagent cannot run on `route`, or null; subagents.cjs asks before it launches, so a
-   * subagent saved on an Antigravity model fails with the reason before any AO session starts.
-   */
-  const subagentRouteRefusal = async (route) => {
-    const model = await antigravityRouteModel(route);
-    return model ? `${model} is served by Antigravity. ${ANTIGRAVITY_HARNESS_NOTE}` : null;
-  };
-  /**
    * A saved team run as a subagent (subagents.cjs): the team works on the task as a chat of its own
    * (chat_send in team mode, started in the background as a /goal round is), and its closing cards'
    * answers are the report. Only teams whose every role has a model are offered.
@@ -11671,7 +11905,7 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   /** Resolves once every deleted-message, archive and unsent-draft change so far is on disk (saved off the main thread too). */
   const chatEditsSaved = () => Promise.all([chatEdits.saved(), archive.saved(), chatDrafts.saved()]);
   return Object.freeze({ call, configureChatAutobot, restoreSchedules, dispose, goalsSaved, schedulesSaved, wakeupsSaved, chatEditsSaved, startGoalWatch, watchGoals,
-    startAutonomousTurnWatch, adoptAutonomousTurns, knownModelsSaved, goalAfterRun, queueAfterRun, scoreAfterRun, scheduleWakeup, registerCommandWatch, registerCommandMonitor, chatInputCheck, goalTool, chatTitleTool, chatRedactTool, chatMoveTool, moveAfterRun: applyMove, reviewToolCall, sessionModel, loopAfterRun, chatScheduleAfterRun, routineCommand, sshRequest, readOnlyInspection, nativeCommandReview, routineAppTool, githubRead, routineAppCommand, attachedFileRead, inAllowedApp, blockedRequest, screenSshExec, recommendedAnswer, subagentLaunchArgs, subagentRouteRefusal, subagentTeams, restoreRuns, resumeInterrupted, stopTracking });
+    startAutonomousTurnWatch, adoptAutonomousTurns, knownModelsSaved, goalAfterRun, queueAfterRun, scoreAfterRun, scheduleWakeup, registerCommandWatch, registerCommandMonitor, chatInputCheck, goalTool, chatTitleTool, chatRedactTool, chatMoveTool, moveAfterRun: applyMove, reviewToolCall, sessionModel, loopAfterRun, chatScheduleAfterRun, routineCommand, sshRequest, readOnlyInspection, nativeCommandReview, routineAppTool, githubRead, routineAppCommand, attachedFileRead, inAllowedApp, blockedRequest, screenSshExec, recommendedAnswer, subagentLaunchArgs, subagentTeams, restoreRuns, resumeInterrupted, stopTracking });
 }
 
 module.exports = { QUOTA_EXHAUSTED, quotaResets, REQUEST_REFUSED, refusedReason, agentApiError, ROUTE_REFUSED, DRIVER_INCOMPATIBLE, staleWhileRevalidate, createAgentOrchestratorWorkflow, delayToMilliseconds, reviewScriptExcerpts, FALLBACK_JUDGE_ALLOWS, fallbackJudgeAllows, fallbackJudgeRule, clausesFrom, resolveAoNativeConnection, findInstalledCodexExecutable, codexCliExecutable, aoWebCatalogForModel };

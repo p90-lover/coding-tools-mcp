@@ -258,8 +258,8 @@ export function AgentOrchestratorComposerControls({
   const [reload, setReload] = useState(0);
   // The harness strip's name bubble: the hovered or focused logo's name, at that row's height.
   const [tip, setTip] = useState<{ label: string; top: number } | null>(null);
-  // Why some of CPA's models are left out of this harness's list (Antigravity's run only in the agy
-  // chat). Declared after the other state, whose order the composer's tests rely on.
+  // Why some of CPA's models are left out of this harness's list, when the catalog says (`withheld`).
+  // Declared after the other state, whose order the composer's tests rely on.
   const [withheld, setWithheld] = useState("");
   const shown = useRef("");
   // The route as it is now: a catalog that arrives after the user picked another model must not

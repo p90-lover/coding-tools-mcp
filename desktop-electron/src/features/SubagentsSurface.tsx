@@ -276,7 +276,7 @@ export function SubagentsSurface({ active = true, setError }: { active?: boolean
         const catalogs = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
         for (const { catalog } of catalogs) rememberCpaProviders(catalog.capabilities);
         setChoices(modelChoices(catalogs));
-        // Why a model is not offered, as any agent's list says (Antigravity's run only in the agy chat).
+        // Why a model is not offered, as any agent's list says.
         setGaps(Object.assign({}, ...catalogs.map(({ catalog }) => catalog.unavailable ?? {})));
       });
     return () => { live = false; };
