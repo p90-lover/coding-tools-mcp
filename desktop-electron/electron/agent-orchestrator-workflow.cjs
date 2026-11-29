@@ -6859,6 +6859,12 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   const autoRetryPause = (attempt, local = false) => (local ? LOCAL_RETRY_PAUSES_MS : AUTO_RETRY_PAUSES_MS)[Math.min(Math.max(attempt, 1), AUTO_RETRY_LIMIT) - 1];
   const countdown = ms => ms >= 120_000 ? `${Math.ceil(ms / 60_000)} min` : `${Math.ceil(ms / 1000)}s`;
   const autoRetrySeen = new Map(); // `${runId}:${nodeId}:${attempt}` -> when this failure was first seen
+  // Automatic restarts of a run whose drive failed again before its card's turn started, by run:
+  // { failure: the card's last receipt when counted, count }. Such a failure adds no receipt, so the
+  // attempt (the card's history) never grew, and the pause, counted from that receipt (hours old),
+  // was always over. A Coding Agent chat restarted every 1.5 s for hours that way, and each start's
+  // fresh grant rewrote the whole 22 MB store (2026-11-29). A start by anyone else forgets the count.
+  const restartsBeforeTurn = new Map();
   // Runs whose automatic retry the person ended by changing the chat's setup in the composer
   // (chat_retry_cancel): the retry relaunches the card's saved route, so it kept running the old
   // harness and model for up to half an hour after they picked another (the user, 2026-11-12: "i
@@ -6915,15 +6921,16 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
    * that timed out throws out of driveRun before recoverHeld sees the held card): on, a held step,
    * within the attempt limit, and not a failure only the person can fix.
    */
-  function autoRetryAllowed(mission, fallbackError = "") {
+  function autoRetryAllowed(mission, fallbackError = "", restarts = 0) {
     if (!chatPreferences.get().autoRetry || !mission || mission.cancelled || mission.paused || mission.execution_mode !== "single") return false;
     if (retryCancelled(mission.workspace_id, mission.id)) return false;
     if (mission.nodes.some(node => ["running", "reserved"].includes(node.state))) return false;
     const node = mission.nodes.find(entry => entry.state === "held" && entry.role !== "retry")
       ?? mission.nodes.find(entry => entry.state === "held")
       ?? mission.nodes.find(entry => entry.state === "pending" && ((entry.history?.length ?? 0) > 0 || Boolean(fallbackError)));
-    const error = String((node?.state === "pending" ? node.history?.at(-1)?.error || fallbackError : node?.receipt?.error || fallbackError) || "");
-    const attempt = node?.state === "pending" ? Math.max(1, node.history?.length ?? 0) : (node?.history?.length ?? 0) + 1;
+    // A pending card's history is a failure already retried: the drive's own failure is the current one.
+    const error = String((node?.state === "pending" ? fallbackError || node.history?.at(-1)?.error : node?.receipt?.error || fallbackError) || "");
+    const attempt = (node?.state === "pending" ? Math.max(1, node.history?.length ?? 0) : (node?.history?.length ?? 0) + 1) + restarts;
     return Boolean(node) && !POOL_EXHAUSTED.test(error) && !MODEL_RETIRED.test(error) && !REQUEST_REFUSED.test(error) && !ROUTE_REFUSED.test(error)
       && !DRIVER_INCOMPATIBLE.test(error)
       && !pickedModelSince(mission) && attempt <= AUTO_RETRY_LIMIT;
@@ -7580,25 +7587,33 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     void (async () => {
       const failed = await mission();
       const fallbackError = String(state?.detail || "");
-      if (!current() || !autoRetryAllowed(failed, fallbackError)) {
+      // The same growing pause as autoRetryStep: 10 s before the first try, 20 s before the second
+      // (2 s and 5 s for a failure that never reached the provider).
+      const held = failed?.nodes.find(node => node.state === "held" && node.role !== "retry")
+        ?? failed?.nodes.find(node => node.state === "held")
+        ?? failed?.nodes.find(node => node.state === "pending" && ((node.history?.length ?? 0) > 0 || Boolean(fallbackError)));
+      const lastReceipt = held?.state === "pending" ? held.history?.at(-1) : held?.receipt;
+      // Restarted before and failed again with no new receipt: no turn started in between.
+      const failure = String(lastReceipt?.request_key || lastReceipt?.finished_at_ms || "");
+      const counted = restartsBeforeTurn.get(key);
+      const restarts = counted?.failure === failure ? counted.count : 0;
+      if (!current() || !autoRetryAllowed(failed, fallbackError, restarts)) {
         if (state) state.autoRetryScheduled = false;
         return;
       }
-      // The same growing pause as autoRetryStep: 10 s before the first try, 20 s before the second
-      // (2 s and 5 s for a failure that never reached the provider).
-      const held = failed.nodes.find(node => node.state === "held" && node.role !== "retry")
-        ?? failed.nodes.find(node => node.state === "held")
-        ?? failed.nodes.find(node => node.state === "pending" && ((node.history?.length ?? 0) > 0 || Boolean(fallbackError)));
-      const lastReceipt = held?.state === "pending" ? held.history?.at(-1) : held?.receipt;
-      const attempt = Math.max(1, held?.state === "pending" ? (held.history?.length ?? 0) : (held?.history?.length ?? 0) + 1);
-      // Counted from when the step failed, as autoRetryStep counts it.
-      const failedAt = Number(lastReceipt?.finished_at_ms);
+      const attempt = Math.max(1, held?.state === "pending" ? (held.history?.length ?? 0) : (held?.history?.length ?? 0) + 1) + restarts;
+      // A held card's receipt is the failure: its pause counts from then, as autoRetryStep counts it.
+      // A pending card's receipt is an earlier failure, already retried; this one happened just now.
+      const failedAt = held?.state === "held" ? Number(lastReceipt?.finished_at_ms) : NaN;
       const since = Number.isFinite(failedAt) && failedAt > 0 ? Math.max(0, now() - Math.min(failedAt, now())) : 0;
-      later(Math.max(0, autoRetryPause(attempt, localFailure(String(lastReceipt?.error || fallbackError || ""))) - since), () => {
+      const error = held?.state === "pending" ? fallbackError || lastReceipt?.error : lastReceipt?.error || fallbackError;
+      later(Math.max(0, autoRetryPause(attempt, localFailure(String(error || ""))) - since), () => {
         void (async () => {
           if (state) state.autoRetryScheduled = false;
           const latest = await mission();
-          if (!current() || !autoRetryAllowed(latest, fallbackError)) return;
+          if (!current() || !autoRetryAllowed(latest, fallbackError, restarts)) return;
+          restartsBeforeTurn.set(key, { failure, count: restarts + 1 });
+          if (restartsBeforeTurn.size > 500) restartsBeforeTurn.delete(restartsBeforeTurn.keys().next().value);
           logger?.info?.("ao.auto_retry_restart", { attempt });
           await startRun({ workspaceId, runId, executable }, { fromAutoRetry: true });
         })().catch(failedTry);
@@ -7640,6 +7655,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     if (retryState && (retryState.stopped || existing !== retryState)) {
       return { ok: true, started: false, status: existing?.status ?? "held" };
     }
+    // A start by the person (or a new send, or the app's own recovery) begins the automatic retries' count again.
+    if (!fromAutoRetry && !retryState) restartsBeforeTurn.delete(key);
     const state = retryState ?? { status: "starting", starting: true, detail: "Awaiting local approval", recoveryDecisions: existing?.recoveryDecisions };
     state.starting = true;
     backgroundRuns.set(key, state);
