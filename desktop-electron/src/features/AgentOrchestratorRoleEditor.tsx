@@ -24,8 +24,8 @@ export type AoModelCapabilities = {
 /** `held`: listed models CPA is not listing right now (kept from memory), with why; they still run.
  *  `stale`: CPA could not be read, so the list is the remembered one. */
 /** `scores`: each model's points from finished Team rounds (model-scores.ts), for the picker's badges. */
-/** `withheld`: why some of CPA's models are left out of this harness's list (Antigravity's run only in
- *  the agy chat); each one is also in `unavailable` with that reason. */
+/** `withheld`: why some of CPA's models are left out of this harness's list, when the catalog leaves
+ *  any out; each one is also in `unavailable` with that reason. */
 export type AoModelCatalog = { models: string[]; capabilities?: Record<string, AoModelCapabilities>; unavailable?: Record<string, string>;
   held?: Record<string, string>; stale?: boolean; scores?: Record<string, ModelScoreHint>; withheld?: string };
 /**
@@ -551,7 +551,7 @@ export function HarnessPicker({ route, harnesses, loadModels, onChange, disabled
   const missing = Boolean(own?.models.length) && Boolean(route.model) && route.model !== AGENT_DEFAULT_MODEL && !own!.models.includes(route.model) && !own!.models.includes(baseModel)
     && (!native || Boolean(own?.unavailable?.[route.model] ?? own?.unavailable?.[baseModel]));
   const missingWhy = missing ? own?.unavailable?.[route.model] ?? own?.unavailable?.[baseModel] : undefined;
-  // Why some of CPA's models are not in the list at all (Antigravity's run only in the agy chat), once.
+  // Why some of CPA's models are not in the list at all, when the catalog says (`withheld`), once.
   const withheld = [...new Set((catalogs ?? []).map(item => item.catalog.withheld).filter((note): note is string => Boolean(note)))];
   const { efforts, nativeMax, context, fullLimit, presets, fixed } = routeTuning(route, capability);
   const webEffort = native && isWebModel(route.model);
