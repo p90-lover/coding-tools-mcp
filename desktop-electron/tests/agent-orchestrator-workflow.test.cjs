@@ -2116,6 +2116,54 @@ test("with Retry automatically on, a single chat whose failed launch spent its o
   assert.equal(world.grants, 2, "the retry asked for a fresh grant instead of relaunching on the spent one");
 });
 
+test("a single chat whose run fails again before its turn starts waits each automatic pause in full and stops at the limit", async () => {
+  // Seen live 2026-11-29 (Coding Agent): the card's last receipt was a failure from 9 hours before,
+  // retried long ago; each drive then failed before any turn started, so no receipt was added. The
+  // pause, counted from that old receipt, was always over and the attempt never grew: the run
+  // restarted every 1.5 s for hours, and each start's fresh grant rewrote the whole 22 MB store.
+  const pauses = [10_000, 20_000, 30_000, 60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000];
+  let grants = 0;
+  const run = { id: "r1", workspace_id: "ws-1", project_id: "task-1", execution_mode: "single", revision: 2, cancelled: false,
+    nodes: [{ id: "lead", role: "planner", state: "pending", parents: [], route: { model: "gemini-4-argon", provider_id: "cliproxyapi-antigravity" },
+      history: [{ status: "held", error: "unexpected status 401 Unauthorized", finished_at_ms: Date.now() - 9 * 3_600_000 }], receipt: null }] };
+  const requestHeadless = async (endpoint) => {
+    if (endpoint === "/api/v1/ao/read") return { ok: true, team: null, worker_capacity: { r1: 1 }, runs: [structuredClone(run)] };
+    if (endpoint === "/api/v1/ao/grant") {
+      grants += 1;
+      run.revision += 1;
+      run.grant = { executable_sha256: "a".repeat(64), max_turns: 1, turns_started: 0, granted_at_ms: Date.now(), expires_at_ms: Date.now() + 3_600_000 };
+      return { ok: true, run: structuredClone(run), grant: run.grant };
+    }
+    throw new Error(`The card could not be prepared (${endpoint})`);
+  };
+  // Short timers run; the automatic retry's pauses are only recorded, and fired by the test.
+  const waiting = [];
+  const workflow = createAgentOrchestratorWorkflow({ requestHeadless, findCodexExecutable: () => "C:/Codex/codex.exe",
+    webBridgeReadiness: async () => ({ authenticated: true, ready: true }),
+    setTimer: (fn, ms) => ms <= 1_000 ? setTimeout(fn, ms) : (waiting.push({ fn, ms }), { unref() {} }),
+    clearTimer: (timer) => clearTimeout(timer),
+    resolveHarness: async () => ({ expected_sha256: "a".repeat(64), executable: path.resolve("codex.exe") }) });
+  const nextRetry = async () => {
+    for (let i = 0; i < 100; i += 1) {
+      const index = waiting.findIndex(entry => pauses.includes(entry.ms));
+      if (index >= 0) return waiting.splice(index, 1)[0];
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return null;
+  };
+  try {
+    await workflow.call("chat_auto_retry", { enabled: true });
+    await workflow.call("start_run", { workspaceId: "ws-1", runId: "r1" });
+    const waited = [];
+    for (let retry = await nextRetry(); retry; retry = await nextRetry()) {
+      waited.push(retry.ms);
+      retry.fn();
+    }
+    assert.deepEqual(waited, pauses, "every restart waited its whole pause, growing, and the eighth was the last");
+    assert.equal(grants, 1 + pauses.length, "one grant per start, not one every 1.5 s");
+  } finally { workflow.dispose(); }
+});
+
 test("a lost connection is retried even on a card with many finished rounds, but never a sign-in failure", async () => {
   const proxy = "proxyconnect tcp: dial tcp 127.0.0.1:17891: connectex: No connection could be made";
   for (const [error, retried] of [[proxy, true], [`API error 503: auth_unavailable ${proxy}`, false]]) {
