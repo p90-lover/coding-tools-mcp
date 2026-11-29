@@ -843,16 +843,35 @@ function refreshConfiguration(state, managementKey, proxyApiKey, outboundProxyUr
  * CPA's management key for the person's own apps on this PC: SHA and Shadow SHA sign in to CPA's management
  * center with it, so their CPA panel opens signed in. It sits in CPA's private state folder beside config.yaml,
  * which already holds the proxy key those apps read (the person chose a folder-protected file, 2026-11-29).
- * Written only when it changes; returns "unchanged" or "written".
+ * Written only when it changes; returns "unchanged" or "written". On Windows the file keeps only this user's and
+ * SYSTEM's access, on every call (a file an earlier build wrote is narrowed too); if that fails, the file is
+ * removed rather than left readable, and the apps fall back to a one-time sign-in.
  */
 const MANAGEMENT_KEY_FILE = "management-key.json";
-function shareManagementKey(state, managementKey) {
+function shareManagementKey(state, managementKey, { platform = process.platform, runSync = spawnSync } = {}) {
   const filePath = path.join(state, MANAGEMENT_KEY_FILE);
   const next = `${JSON.stringify({ version: 1, managementKey })}\n`;
-  try { if (fs.readFileSync(filePath, "utf8") === next) return "unchanged"; }
+  let result = "written";
+  try { if (fs.readFileSync(filePath, "utf8") === next) result = "unchanged"; }
   catch (error) { if (error.code !== "ENOENT") throw error; }
-  writePrivateFileAtomic(filePath, next);
-  return "written";
+  if (result === "written") writePrivateFileAtomic(filePath, next);
+  if (platform === "win32") {
+    try { ownerOnly(filePath, runSync); }
+    catch (error) { fs.rmSync(filePath, { force: true }); throw error; }
+  }
+  return result;
+}
+
+// G:\AppData lets the Users group read everything below it, Codex's sandbox accounts included, and this is CPA's
+// admin key: the file keeps only this Windows user's and SYSTEM's access, with nothing inherited (2026-11-30).
+function ownerOnly(filePath, runSync = spawnSync) {
+  const system32 = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
+  const options = { encoding: "utf8", windowsHide: true, timeout: 15_000 };
+  const who = runSync(path.join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], options);
+  const sid = /"(S-1-5-21-[\d-]+)"/.exec(String(who.stdout || ""))?.[1];
+  if (!sid) throw new Error("Could not read this Windows user's SID");
+  const set = runSync(path.join(system32, "icacls.exe"), [filePath, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "*S-1-5-18:(F)"], options);
+  if (set.status !== 0) throw new Error(`icacls could not narrow the key file's access (exit ${set.status})`);
 }
 
 function refresh(stateValue) {
@@ -864,7 +883,9 @@ function refresh(stateValue) {
     requiredSecret("CODING_TOOLS_CPA_PROXY_API_KEY"),
     String(process.env.CODING_TOOLS_CPA_OUTBOUND_PROXY_URL || ""),
   );
-  shareManagementKey(state, managementKey);
+  // Sharing the key never stops CPA's configuration: without the file the apps sign in once by hand.
+  try { shareManagementKey(state, managementKey); }
+  catch (error) { console.error(`CPA management key not shared: ${error.message}`); }
   console.log(`CPA configuration ${result}`);
 }
 
@@ -892,7 +913,9 @@ function run(homeValue, stateValue) {
     String(process.env.CODING_TOOLS_CPA_OUTBOUND_PROXY_URL || ""),
   ));
   if (process.platform !== "win32") fs.chmodSync(configPath, 0o600);
-  shareManagementKey(state, managementKey);
+  // Sharing the key never stops CPA from starting: without the file the apps sign in once by hand.
+  try { shareManagementKey(state, managementKey); }
+  catch (error) { console.error(`CPA management key not shared: ${error.message}`); }
   removeOldMainLogs(state);
   endStaleCpa(8317);
 
