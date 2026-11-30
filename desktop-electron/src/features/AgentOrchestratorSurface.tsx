@@ -29,7 +29,7 @@ import {
 import "./agent-orchestrator.css";
 import "./codex-chat.css";
 import "./claude-theme.css";
-import { onAoPush, useSurfaceHidden } from "./page-visibility";
+import { onAoPush, SurfaceHiddenContext, useSurfaceHidden } from "./page-visibility";
 
 type Clause = { id: string; title: string; detail?: string; state: string };
 type PlanTask = {
@@ -624,6 +624,7 @@ export function AgentOrchestratorSurface({ language, setError, pane, pageNumber 
 }) {
   const copy = words[language];
   const surfaceHidden = useSurfaceHidden();
+  const hiddenTab = useContext(SurfaceHiddenContext);
   const pageRegistry = useContext(ChatPagesContext);
   const [initialPageSelection] = useState(() => !pane && pageRegistry ? readPageSelection(pageId) : null);
   const attachmentPreview = useCallback((file: string) => window.codexWebLauncher?.attachmentPreview?.(file)
@@ -2300,6 +2301,16 @@ export function AgentOrchestratorSurface({ language, setError, pane, pageNumber 
     if (first) showInMain(first.workspaceId, first.taskId);
     else startNewChat();
   };
+  const swapSplitPanes = (from: string, to: string) => {
+    const primary = from === "main" || to === "main";
+    const other = splitPanes.find((item) => item.id === (to === "main" ? from : to));
+    if (!other?.taskId) return;
+    const target = { kind: "cell", col: other.col, row: other.row } as const;
+    if (!primary) { moveSplitPane(from, target); return; }
+    if (!chatTaskId) return;
+    moveMainChat(target);
+    if (to === "main") setFocusedPane("main");
+  };
   /** Close split view: a pane goes; the window's own chat closed hands its place to the first pane with a chat. */
   const closeSplitPane = (id: string) => {
     if (!splitPanes.length) return;
@@ -3230,6 +3241,8 @@ export function AgentOrchestratorSurface({ language, setError, pane, pageNumber 
           maxColumns={splitMaxCols} onMaxColumns={setSplitMaxCols}
           onDropChat={pane ? undefined : (chat, target) => openInSplit(chat.workspaceId || workspaceId, chat.taskId, target)}
           onMovePane={pane ? undefined : moveSplitPane}
+          mainChatId={view === "chat" ? chatTaskId ?? "" : ""}
+          onSwapPanes={pane || hiddenTab ? undefined : swapSplitPanes}
           panes={pane ? [] : splitPanes.map((item) => ({ ...item, content: <AgentOrchestratorSurface language={language} setError={setError} pageNumber={pageNumber} pageId={pageId}
             pane={{ id: item.id, workspaceId: item.workspaceId, taskId: item.taskId, onNewChat: (id, newScreen) => newScreen ? openNewChat(id, true) : newChatInPane(item.id, id), onClose: () => closeSplitPane(item.id),
               onChat: (id, taskId) => setSplitPanes((current) => current.map((entry) => entry.id === item.id ? { ...entry, workspaceId: id, taskId } : entry)) }} /> }))}>

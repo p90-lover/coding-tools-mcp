@@ -3121,7 +3121,9 @@ export function AgentOrchestratorChat({
               ? <input autoFocus className="cx-title-input" aria-label="Chat name" maxLength={240} value={renaming}
                   onChange={(event) => setRenaming(event.target.value)} onBlur={() => void commitRename()}
                   onKeyDown={(event) => { if (event.key === "Enter") void commitRename(); if (event.key === "Escape") setRenaming(null); }} />
-              : <h2 title="Double-click to rename" onDoubleClick={() => chat && thread && setRenaming(chat.title)}>{chat?.title || pendingTitle || CHAT_DEFAULT_TITLE}</h2>
+              : <h2 data-chat-split-title={chat ? "" : undefined} title={onClosePane && chat ? "Ctrl+click to move\nDouble-click to rename" : "Double-click to rename"}
+                  onDoubleClick={(event) => { if (chat && thread && !(onClosePane && event.ctrlKey)) setRenaming(chat.title); }}>
+                  {chat?.title || pendingTitle || CHAT_DEFAULT_TITLE}</h2>
             : <input aria-label="Task name" className="cx-title-input is-new" maxLength={240} placeholder={CHAT_DEFAULT_TITLE}
                 value={title} onChange={(event) => setTitle(event.target.value)} />}
           {pendingCreation && !chat ? <span className="cx-status status-queued" role="status">Starting</span> : null}
