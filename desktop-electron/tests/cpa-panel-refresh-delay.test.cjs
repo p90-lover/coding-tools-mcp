@@ -26,7 +26,7 @@ function panel({ delay, hash = "#/quota", routes = {} } = {}) {
       querySelectorAll: () => [], addEventListener() {} },
     sessionStorage: { getItem: () => marker },
     localStorage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
-    location: { hash }, innerWidth: 900,
+    location: { hash, origin: 'http://127.0.0.1:8317' }, innerWidth: 900,
     Date: { now: () => clock.now, parse: Date.parse },
     setInterval() {}, addEventListener() {},
     setTimeout: (fn, ms = 0) => { const timer = { fn, at: clock.now + ms }; timers.push(timer); return timer; },
@@ -106,6 +106,21 @@ test("cached quota replies remain immediate while another account is refreshing"
   const cached = p.ask("cached"); p.advance();
   assert.equal(cached.result.status, 200);
   assert.equal(p.network.length, 2, "a cache hit never joins the network queue");
+});
+
+test("the v8 dashboard's read-only quota calls use the same pacing and recover after a refusal", () => {
+  const path = "http://127.0.0.1:8317/v8/management/requests/api-call";
+  const p = panel();
+  p.ask("one", path); p.ask("two", path);
+  assert.equal(p.network.length, 1);
+  p.answer(0, 429);
+  p.advance(2000);
+  assert.equal(p.network.length, 2);
+  p.answer(1);
+  const other = new p.context.XMLHttpRequest();
+  other.open("POST", path);
+  other.send(JSON.stringify({ authIndex: "two", method: "POST", url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume" }));
+  assert.equal(p.network.length, 3, "unrelated actions are not replayed or queued by the quota reader");
 });
 
 test("non-quota management requests and requests outside quota pages are not queued", () => {
