@@ -8,6 +8,18 @@ const PLATFORM_LOGIN = "https://platform.openai.com/login";
 let checking = false, debounce, queued = false, generation = 0;
 const bytes = value => Uint8Array.from(atob(value), char => char.charCodeAt(0));
 async function pairing() { return (await chrome.storage.session.get("pairing")).pairing; }
+// The app identities this profile approved (1.3.0). Coding Tools and Coding Agent share this connector
+// but each has its own key, and one trusted key turned the other app's pairing into a hard failure
+// (2026-12-04). A new identity still needs its matching code approved here; approving adds it.
+const MAX_TRUSTED = 8;
+async function trustedKeys() {
+  const saved = await chrome.storage.local.get("trustedAppKeys"), legacy = (await chrome.storage.local.get("trustedAppKey")).trustedAppKey;
+  const keys = Array.isArray(saved.trustedAppKeys) ? saved.trustedAppKeys.filter(key => typeof key === "string") : [];
+  return [...new Set([...keys, ...(typeof legacy === "string" ? [legacy] : [])])];
+}
+async function trust(key) {
+  await chrome.storage.local.set({ trustedAppKeys: [key, ...(await trustedKeys()).filter(item => item !== key)].slice(0, MAX_TRUSTED) });
+}
 async function update(patch, token, revision = generation) { const current = await pairing(); if (revision === generation && current && (!token || current.token === token)) await chrome.storage.session.set({ pairing: { ...current, ...patch } }); }
 async function startChecking() {
   const pair = await pairing();
@@ -58,8 +70,9 @@ async function begin(message, sender) {
   const pair = { port: message.port, token: message.token };
   const hello = await request(pair, "/hello");
   await verifyProof(pair, hello);
-  const trusted = (await chrome.storage.local.get("trustedAppKey")).trustedAppKey;
-  if (trusted && trusted !== hello.publicKey) throw new Error("This is a different app identity. Remove the connector's saved pairing before trusting a replacement.");
+  // An identity this profile has not approved (a first app, or the other app sharing this connector)
+  // waits for its matching code to be approved; it is never trusted without that.
+  const trusted = (await trustedKeys()).includes(hello.publicKey);
   generation++;
   const target = message.target === "platform" ? "platform" : "chatgpt";
   await chrome.storage.session.set({ pairing: { ...pair, ...hello, target, approved: Boolean(trusted), sent: false,
@@ -141,7 +154,8 @@ async function check() {
 function schedule() { clearTimeout(debounce); debounce = setTimeout(() => { void check().catch(() => { void update({ status: "The connection ended or could not be verified. Check Coding Tools; open a new connection to retry." }); }); }, 500); }
 chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
   if (message?.type !== "connect") return false;
-  void begin(message, sender).then(reply, () => reply({ ok: false, error: "Connector pairing failed. Open a fresh connection from Coding Tools." }));
+  // The reason reaches the connection page (1.3.0); it said only "pairing failed" before.
+  void begin(message, sender).then(reply, error => reply({ ok: false, error: `Connector pairing failed: ${String(error?.message || "unknown error").slice(0, 200)}. Open a fresh connection from the app.` }));
   return true;
 });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -151,10 +165,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     void (async () => {
       const revision = generation, pair = await pairing();
       if (!pair || message.code !== pair.code || pair.expiresAt <= Date.now()) throw new Error("Changed or expired connection");
-      const trusted = (await chrome.storage.local.get("trustedAppKey")).trustedAppKey;
       const current = await pairing();
-      if (generation !== revision || current?.token !== pair.token || (trusted && trusted !== pair.publicKey)) throw new Error("Changed app connection");
-      await chrome.storage.local.set({ trustedAppKey: pair.publicKey });
+      if (generation !== revision || current?.token !== pair.token || current.publicKey !== pair.publicKey) throw new Error("Changed app connection");
+      await trust(pair.publicKey);
       await update({ approved: true, status: "Waiting for ChatGPT sign-in" }, pair.token, revision);
       if (generation === revision) void startChecking().catch(() => {});
       return { ok: true };
