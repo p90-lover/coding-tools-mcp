@@ -61,7 +61,7 @@ test("a ChatGPT connection is unchanged, and a Platform capture never answers it
 
 test("a first app identity requires explicit Chrome approval before any cookie export",async t=>{
  const c=await connection(t),w=worker();const answer=await w.begin(c.message,c.sender);assert.equal(answer.approvalRequired,true);assert.deepEqual(w.calls.cookies,[]);assert(w.calls.tabs.includes(`${EXTENSION_ORIGIN}/confirm.html`));
- assert.equal((await w.approve()).ok,true);assert.equal(w.local.trustedAppKey,identity.publicKey);
+ assert.equal((await w.approve()).ok,true);assert.deepEqual(w.local.trustedAppKeys,[identity.publicKey]);
  const transfer=await c.value.result;assert.equal(w.calls.captures,1);assert.deepEqual(w.calls.cookies,["chatgpt.com","openai.com"]);await wait(()=>w.session.pairing.status.startsWith("Session sent"));assert(!w.session.pairing.status.startsWith("Verified"),"receipt is never evidence of authentication");transfer.complete(true);
  assert(!JSON.stringify(w.session).includes("fixture-only"));assert(!JSON.stringify(w.local).includes("PRIVATE KEY"));
 });
@@ -108,11 +108,22 @@ test("a stale confirmation button cannot approve a newer pending pairing",async 
  const first=await connection(t),second=await connection(t),w=worker();await w.begin(first.message,first.sender);const code=w.session.pairing.code;
  await w.begin(second.message,second.sender);
  const result=await new Promise(resolve=>w.listeners.internal({type:"approve",code},{id:EXTENSION_ID,url:`${EXTENSION_ORIGIN}/confirm.html`},resolve));
- assert.equal(result.ok,false);assert.equal(w.local.trustedAppKey,undefined);assert.deepEqual(w.calls.cookies,[]);
+ assert.equal(result.ok,false);assert.equal(w.local.trustedAppKey,undefined);assert.equal(w.local.trustedAppKeys,undefined);assert.deepEqual(w.calls.cookies,[]);
 });
 
-test("a changed app identity is never silently trusted",async t=>{
- const c=await connection(t),w=worker({trusted:"different-app"});await assert.rejects(w.begin(c.message,c.sender),/different app identity/);assert.deepEqual(w.calls.cookies,[]);assert.equal(w.local.trustedAppKey,"different-app");
+// 2026-12-04: Coding Tools and Coding Agent share this connector (one extension id) with keys of their own,
+// and a profile paired with one refused the other ("Connector pairing failed"). Connector 1.3.0 keeps every
+// identity the person approved: another app's identity is never silently trusted, it waits for approval.
+test("another app's identity needs its own approval, and then both apps stay trusted",async t=>{
+ const c=await connection(t),w=worker({trusted:"different-app"});const answer=await w.begin(c.message,c.sender);
+ assert.equal(answer.approvalRequired,true,"not refused, not trusted: the matching code must be approved");assert.deepEqual(w.calls.cookies,[]);assert(w.calls.tabs.includes(`${EXTENSION_ORIGIN}/confirm.html`));
+ assert.equal((await w.approve()).ok,true);assert.deepEqual(w.local.trustedAppKeys,[identity.publicKey,"different-app"],"the earlier app keeps its pairing");
+ const transfer=await c.value.result;assert.equal(w.calls.captures,1);transfer.complete(true);
+});
+test("a failed pairing says why on the connection page",async t=>{
+ const c=await connection(t),w=worker({helloTransform:hello=>({...hello,code:"0000-0000-0000-0000"})});
+ const reply=await new Promise(resolve=>w.listeners.external(c.message,c.sender,resolve));
+ assert.equal(reply.ok,false);assert.match(reply.error,/^Connector pairing failed: App pairing code does not match its signed identity\./);
 });
 test("expiry and sent capture fences prevent replay after uncertain delivery",async t=>{
  const c=await connection(t),w=worker({authenticated:false});await w.begin(c.message,c.sender);w.session.pairing.approved=true;w.session.pairing.sent=true;await w.check();assert.equal(w.calls.captures,0);
