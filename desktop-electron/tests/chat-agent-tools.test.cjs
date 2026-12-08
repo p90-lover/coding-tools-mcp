@@ -3039,14 +3039,18 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     controlled: () => controlled,
     appName: (app) => windows.find((item) => item.app === app)?.appName ?? app,
     appAllowed: (app, workspaceId, session) => allowed.has(`${workspaceId}:${session}:${app}`),
-    askApp: async (request) => { allowed.add(`${request.workspaceId}:${request.aoSession}:${request.target.app}`); return { allowed: true }; },
+    askApp: async (request) => {
+      if (request.aoSession === "ao-denied") return { allowed: false };
+      allowed.add(`${request.workspaceId}:${request.aoSession}:${request.target.app}`);
+      return { allowed: true };
+    },
     start: async ({ target }) => { controlled = target; return { state: "active", session_id: "lease-1" }; },
     activity: () => () => undefined,
   };
   const reviewed = [];
   let review = false;
   const catalog = { ...CATALOG, tools: [...CATALOG.tools,
-    ...["computer_list_windows", "computer_select_window", "computer_find_control", "computer_wait", "computer_sequence"].map(tool)] };
+    ...["computer_list_windows", "computer_select_window", "computer_list_controls", "computer_find_control", "computer_wait", "computer_sequence"].map(tool)] };
   const { tools, calls, confirmations } = fixture({ root: tree.root, desktop: () => true, computerControl, catalog, reviewComputerSteps: () => review,
     blockedCommand: (text) => /format c:/i.test(text),
     reviewCall: async (input) => { reviewed.push(input.tool); return { action: "ask", reason: "unsure" }; }, confirm: async () => true });
@@ -3058,9 +3062,15 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     assert.equal((await callTool(chat.url, chat.auth, "computer_list_windows", {})).isError, false);
     assert.equal((await callTool(chat.url, chat.auth, "computer_select_window", { window_id: 7, pid: 70 })).isError, false);
     assert.deepEqual(reviewed, [], "listing the windows and asking for one: the app's card is the person's answer");
-    for (const name of ["computer_snapshot", "computer_action", "computer_sequence", "computer_find_control", "computer_wait"]) {
-      assert.equal((await callTool(chat.url, chat.auth, name, { session_id: "lease-1" })).isError, false, name);
+    for (const name of ["computer_snapshot", "computer_action", "computer_sequence", "computer_find_control", "computer_list_controls", "computer_wait"]) {
+      const args = { session_id: "lease-1" };
+      if (name === "computer_wait") Object.assign(args, { selector: { name: "Progress" }, condition: "hidden" });
+      if (name === "computer_list_controls") Object.assign(args, { selector: { role: "Button" }, limit: 4 });
+      assert.equal((await callTool(chat.url, chat.auth, name, args)).isError, false, name);
       assert.equal(calls.at(-1).body.tool, name, `${name} ran`);
+      if (name === "computer_wait" || name === "computer_list_controls") {
+        for (const key of Object.keys(args)) assert.deepEqual(calls.at(-1).body.arguments[key], args[key], `${name}: ${key}`);
+      }
     }
     assert.deepEqual(reviewed, [], "no step in the allowed app was reviewed");
     assert.equal(confirmations.length, 0, "and nothing waited for the person");
@@ -3080,10 +3090,16 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     await callTool(other.url, other.auth, "computer_action", { session_id: "lease-1" });
     assert.deepEqual(reviewed.slice(2), ["computer_action"]);
 
+    const denied = await session(tools, { agent: "codex", id: "ao-denied" });
+    const before = calls.filter(({ body }) => body?.tool === "computer_list_controls").length;
+    assert.equal((await callTool(denied.url, denied.auth, "computer_list_controls", { session_id: "lease-1" })).isError, true);
+    assert.equal(calls.filter(({ body }) => body?.tool === "computer_list_controls").length, before, "another chat's grant does not expose controls");
+    assert.equal(reviewed.at(-1), "computer_list_controls");
+
     // Review each step: every step goes to the reviewer again, even in the allowed app.
     review = true;
-    await callTool(chat.url, chat.auth, "computer_action", { session_id: "lease-1" });
-    assert.deepEqual(reviewed.slice(3), ["computer_action"]);
+    await callTool(chat.url, chat.auth, "computer_list_controls", { session_id: "lease-1" });
+    assert.deepEqual(reviewed.slice(4), ["computer_list_controls"]);
     assert.equal(tools.computerStepAllowed({ workspaceId: "ws1", session: "ao-1", tool: "computer_select_window" }), null);
   } finally { await tools.close(); tree.cleanup(); }
 });

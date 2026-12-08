@@ -36,7 +36,7 @@ const GUIDES = Object.freeze({
 2. computer_select_window {window_id, pid}: the person is asked in the chat to allow the app. The call returns only once they answered: wait for it, and do nothing else meanwhile. Its result says what they decided ("permission") and gives the session_id. A refusal (APPROVAL_DECLINED) is final: tell the person, and don't ask again or work around it.
 3. Observe: computer_action {session_id, request_id, method: "get_window_state", params: {include_text: true}}. You get the window's accessibility tree, where every element has an index, and a screenshot with its id.
 4. Act on elements by index, not by pixels: click {element_index}, set_value {element_index, value}, perform_secondary_action {element_index, action}. Use x/y only where no element exists; see topic "locate".
-5. Check every step: read get_window_state again and confirm the change before the next step. An accepted input doesn't prove the app did what you meant.
+5. Check every step. For an expected dialog or progress indicator, computer_wait {session_id, selector, condition: "visible" | "hidden"} waits for it to appear or disappear. Otherwise read get_window_state again. An accepted input doesn't prove the app did what you meant.
 6. computer_stop once the task is done.
 
 Rules:
@@ -68,7 +68,7 @@ computer_snapshot and computer_find_control also work on windows the Codex engin
 
   locate: `# Finding what to click, fastest first
 1. Accessibility index. get_window_state {include_text: true} lists elements with their role, name, value and index. Search that text for the label you need ("Save", "Search", "Name"), then click or set_value by element_index. This is exact, ignores DPI and scaling, and needs no image.
-2. UI Automation search. computer_find_control {session_id, selector: {name, role, automation_id, contains}} finds exactly one visible, enabled control. It refuses ambiguous matches: add role or automation_id.
+2. UI Automation search. computer_find_control {session_id, selector: {name, role, automation_id, contains}} finds exactly one visible, enabled control. If ambiguous, use computer_list_controls {session_id, selector, limit} to compare names, roles, IDs and enabled state without capturing pixels. If scan_truncated is true, the list is incomplete; refine the application view before relying on uniqueness or absence. These rows are not Codex element indexes.
 3. Vision, for what has no element (canvas, games, custom-drawn controls, images):
    - Take get_window_state {include_screenshot: true}.
    - Find the target in that image, and click its centre with {x, y, screenshotId}, in that image's pixels.

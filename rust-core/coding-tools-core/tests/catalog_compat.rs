@@ -3,7 +3,10 @@ use coding_tools_core::{data::AppData, tools::registry, CoreState};
 #[test]
 fn extracted_core_preserves_catalog_and_in_memory_state() {
     let advanced = registry::list_tools_for_profile("advanced");
-    assert_eq!(advanced.len(), 71, "advanced tool ABI changed during extraction");
+    assert_eq!(advanced.len(), 74, "advanced tool ABI changed");
+    assert!(advanced
+        .iter()
+        .any(|tool| tool["name"] == "computer_list_controls"));
 
     let mut names = advanced
         .iter()
