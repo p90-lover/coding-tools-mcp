@@ -128,6 +128,8 @@ pub fn refreshable_observation(name: &str) -> bool {
         "project_state"
             | "harness_status"
             | "read_file"
+            | "path_info"
+            | "file_sha256"
             | "search_text"
             | "grep_text"
             | "grep"

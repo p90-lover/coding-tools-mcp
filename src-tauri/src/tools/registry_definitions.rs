@@ -204,6 +204,22 @@ pub const P0_TOOLS: &[(&str, &str, &str, bool, bool, bool)] = &[
         false,
     ),
     (
+        "path_info",
+        "Inspect path metadata",
+        "Inspect an existing file or directory in the workspace or an approved linked project. Returns kind, file size and modification time without reading contents or listing children.",
+        true,
+        false,
+        false,
+    ),
+    (
+        "file_sha256",
+        "Check file SHA-256",
+        "Compute a SHA-256 for one regular file up to 32 MiB in the workspace or an approved linked project. Returns the digest and byte count, not the file contents. Does not run a command.",
+        true,
+        false,
+        false,
+    ),
+    (
         "list_dir",
         "List directory",
         "List directory entries inside the configured workspace.",
@@ -394,6 +410,8 @@ pub const CORE_TOOLS: &[&str] = &[
     "get_default_cwd",
     "set_default_cwd",
     "read_file",
+    "path_info",
+    "file_sha256",
     "list_dir",
     "list_files",
     "search_text",
@@ -446,6 +464,8 @@ pub const CORE_READ_ONLY_TOOLS: &[&str] = &[
     "get_default_cwd",
     "set_default_cwd",
     "read_file",
+    "path_info",
+    "file_sha256",
     "list_dir",
     "list_files",
     "search_text",
@@ -507,6 +527,8 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "get_default_cwd",
     "set_default_cwd",
     "read_file",
+    "path_info",
+    "file_sha256",
     "list_dir",
     "list_files",
     "search_text",
@@ -597,6 +619,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "exec_health_check",
     "get_default_cwd",
     "read_file",
+    "path_info",
+    "file_sha256",
     "list_dir",
     "list_files",
     "search_text",
@@ -700,6 +724,8 @@ pub fn input_schema(name: &str) -> Value {
                     | "apply_patch"
                     | "patch_check"
                     | "read_file"
+                    | "path_info"
+                    | "file_sha256"
                     | "list_files"
                     | "list_dir"
                     | "search_text"
@@ -902,6 +928,14 @@ fn base_input_schema(name: &str) -> Value {
                 "end_line": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0, "description": "Byte offset to start at (use next_offset from the previous page). Overrides start_line." },
                 "max_bytes": { "type": "integer", "minimum": 1, "maximum": 196608, "default": 131072 }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        "path_info" | "file_sha256" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "minLength": 1, "description": "Existing path in the workspace or an approved linked project." }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -1247,7 +1281,7 @@ mod tests {
 
         assert_eq!(
             tools.len(),
-            37 + crate::tools::computer::schema::NAMES.len()
+            39 + crate::tools::computer::schema::NAMES.len()
                 + crate::tools::native_sandbox::NAMES.len()
                 + crate::tools::local_tools::NAMES.len()
                 + crate::tools::codex_runtime::NAMES.len()

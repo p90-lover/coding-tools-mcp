@@ -54,9 +54,9 @@ mod tests {
         assert_eq!(full, describe("advanced"));
         assert!(full["hidden_by_profile"].as_array().unwrap().is_empty());
         assert_eq!(full["advertised_count"], full["registered_count"]);
-        assert_eq!(full["registered_count"], 73);
-        assert_eq!(describe("core")["advertised_count"], 60);
-        assert_eq!(describe("read-only")["advertised_count"], 44);
+        assert_eq!(full["registered_count"], 75);
+        assert_eq!(describe("core")["advertised_count"], 62);
+        assert_eq!(describe("read-only")["advertised_count"], 46);
         assert!(!describe("read-only")["advertised_names"]
             .as_array()
             .unwrap()
@@ -101,6 +101,53 @@ mod tests {
             .iter()
             .any(|n| n == "start_task"));
         assert_ne!(core["catalog_sha256"], full["catalog_sha256"]);
+    }
+
+    #[test]
+    fn file_inspection_tools_are_scoped_read_only_mcp_observations() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("fixture.bin"), b"abc").unwrap();
+        std::fs::write(root.path().join("external.bin"), b"external").unwrap();
+        let ctx = Arc::new(ToolContext::for_test(project, root.path().join("harness")).unwrap());
+        let mut policy = ctx.policy.clone();
+        policy.permission_mode = "read-only".into();
+        super::super::live_policy::commit_updates(
+            vec![(ctx.clone(), policy, "read-only".into())],
+            || Ok(()),
+        )
+        .unwrap();
+        let listed = crate::mcp::server::handle_request(
+            &ctx,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        for name in ["path_info", "file_sha256"] {
+            let entry = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            assert_eq!(entry["annotations"]["readOnlyHint"], true);
+            assert_eq!(entry["annotations"]["openWorldHint"], false);
+            assert_eq!(entry["inputSchema"]["required"], json!(["path"]));
+            let call = |arguments| {
+                crate::mcp::server::handle_request(
+                    &ctx,
+                    &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+                )
+            };
+            let read = call(json!({"path":"fixture.bin","project_root":"nested"}));
+            let output = &read["result"]["structuredContent"];
+            assert_eq!(output["ok"], true, "{read}");
+            assert_eq!(output["path"], "nested/fixture.bin");
+            assert_eq!(output["size_bytes"], 3);
+            assert!(output.get("project_instructions").is_some());
+            let denied = call(json!({"path":root.path().join("external.bin")}));
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+        }
     }
 
     #[test]

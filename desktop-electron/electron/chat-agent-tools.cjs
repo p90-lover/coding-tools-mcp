@@ -156,7 +156,7 @@ const WINDOWS = process.platform === "win32";
 
 // Default on: everything stays inside the session's worktree.
 const AGENT_TOOLS = new Set([
-  "read_file", "list_dir", "list_files", "search_text", "grep_text",
+  "read_file", "path_info", "file_sha256", "list_dir", "list_files", "search_text", "grep_text",
   "apply_patch", "patch_check",
   "git_status", "git_diff", "git_log", "git_show", "git_blame",
   "view_image", "image_info", "compare_images", "ocr_image", "generate_image",
@@ -705,7 +705,8 @@ const COMMAND_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 // Path arguments per tool, taken from the tool schemas (registry_definitions.rs) and the headless
 // dispatch's own default-cwd rewriting (dispatch.rs apply_default_cwd).
 const PATH_ARGUMENTS = Object.freeze({
-  read_file: ["path"], list_dir: ["path"], list_files: ["path"], search_text: ["path"], grep_text: ["path"],
+  read_file: ["path"], path_info: ["path"], file_sha256: ["path"], list_dir: ["path"], list_files: ["path"],
+  search_text: ["path"], grep_text: ["path"],
   git_status: ["path"], git_diff: ["path"], git_log: ["path"], git_show: ["path"], git_blame: ["path"],
   view_image: ["path"], image_info: ["path"], compare_images: ["before_path", "after_path"], ocr_image: ["path"],
   exec_command: ["workdir", "cwd"],

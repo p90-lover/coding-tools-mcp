@@ -3,7 +3,11 @@ use coding_tools_core::{data::AppData, tools::registry, CoreState};
 #[test]
 fn extracted_core_preserves_catalog_and_in_memory_state() {
     let advanced = registry::list_tools_for_profile("advanced");
-    assert_eq!(advanced.len(), 71, "advanced tool ABI changed during extraction");
+    assert_eq!(advanced.len(), 75, "advanced tool ABI changed");
+    for name in ["path_info", "file_sha256"] {
+        let entry = advanced.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(entry["annotations"]["readOnlyHint"], true);
+    }
 
     let mut names = advanced
         .iter()

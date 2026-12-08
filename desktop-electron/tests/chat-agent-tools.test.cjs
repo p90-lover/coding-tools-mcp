@@ -111,6 +111,32 @@ function post(url, body, headers = {}) {
   });
 }
 
+test("file inspection tools are offered and restricted to the chat workspace", async () => {
+  const tree = tempTree();
+  const names = ["path_info", "file_sha256"];
+  const catalog = { ...CATALOG, tools: names.map(tool) };
+  const { tools, calls } = fixture({ root: tree.root, catalog });
+  try {
+    const client = await session(tools);
+    const listed = await post(client.url, { jsonrpc: "2.0", id: 1, method: "tools/list" }, client.auth);
+    for (const name of names) {
+      assert.ok(listed.body.result.tools.some((entry) => entry.name === name));
+      const call = (file) => post(client.url, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { path: file } } }, client.auth);
+      const good = await call("src/a.txt");
+      assert.equal(good.body.result.isError, false);
+      const dispatched = calls.filter((entry) => entry.body?.tool === name);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].body.arguments.path, "src/a.txt");
+      const denied = await call(path.join(tree.checkout, "outside.txt"));
+      assert.equal(denied.body.result.isError, true);
+      assert.equal(calls.filter((entry) => entry.body?.tool === name).length, 1);
+    }
+  } finally {
+    await tools.close();
+    tree.cleanup();
+  }
+});
+
 test("native preview leases expose only their own panel and expire without workspace tools", async () => {
   let stamp = 10_000;
   const panels = new Map(), closed = [];
