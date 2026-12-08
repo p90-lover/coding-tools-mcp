@@ -54,9 +54,9 @@ mod tests {
         assert_eq!(full, describe("advanced"));
         assert!(full["hidden_by_profile"].as_array().unwrap().is_empty());
         assert_eq!(full["advertised_count"], full["registered_count"]);
-        assert_eq!(full["registered_count"], 75);
-        assert_eq!(describe("core")["advertised_count"], 62);
-        assert_eq!(describe("read-only")["advertised_count"], 46);
+        assert_eq!(full["registered_count"], 76);
+        assert_eq!(describe("core")["advertised_count"], 63);
+        assert_eq!(describe("read-only")["advertised_count"], 47);
         assert!(!describe("read-only")["advertised_names"]
             .as_array()
             .unwrap()

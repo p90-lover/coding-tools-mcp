@@ -477,7 +477,7 @@ const COMMAND_LIST_DEFS = Object.freeze([{
 // Opt-in: these see the screen and drive the mouse and keyboard, outside any worktree.
 const DESKTOP_TOOLS = new Set([
   "computer_status", "computer_route", "computer_snapshot", "computer_list_windows", "computer_select_window",
-  "computer_find_control", "computer_wait", "computer_action", "computer_sequence", "computer_stop",
+  "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence", "computer_stop",
   "capture_screenshot", "capture_window", "capture_process", "ocr_screen", "list_windows", "list_displays", "vision_status",
   "computer_guide",
 ]);
@@ -512,6 +512,7 @@ const CONFIRMED_TOOLS = new Map([
   ["computer_list_windows", "list the windows open on your desktop"],
   ["computer_select_window", "use a window on your screen"],
   ["computer_snapshot", "capture the window it controls"],
+  ["computer_list_controls", "read the visible controls in the window it controls"],
   ["computer_find_control", "look for a control in the window it controls"],
   ["computer_wait", "wait for a control in the window it controls"],
   ["computer_action", "click or type in the window it controls"],
@@ -563,12 +564,12 @@ function sshExecDef(hosts) {
 const UNREVIEWED_DESKTOP = new Set(["computer_status", "computer_stop", "computer_route", "vision_status", "computer_guide"]);
 // Calls that act on the window under control: its app must be one the chat may use.
 const CONTROL_TOOLS = new Set([
-  "computer_select_window", "computer_find_control", "computer_wait", "computer_action", "computer_sequence",
+  "computer_select_window", "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence",
 ]);
 // As in Codex's Computer Use, the person's yes is per app, not per step: once a chat may use the
 // app whose window is under control, these run there without the reviewer (computerStepAllowed),
 // unless Computer use > "Review each step" is on.
-const IN_APP_STEPS = new Set(["computer_snapshot", "computer_find_control", "computer_wait", "computer_action", "computer_sequence"]);
+const IN_APP_STEPS = new Set(["computer_snapshot", "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence"]);
 // The agents' names as the person knows them, for "Allow <agent> to use <app>?".
 const AGENT_NAMES = Object.freeze({ "claude-code": "Claude Code", codex: "Codex", "codex-native": "Codex", agy: "Antigravity",
   opencode: "opencode", cline: "Cline", gemini: "Gemini" });
@@ -1442,7 +1443,7 @@ function instructionsFor(groups, { bypass = false, sandboxed = false, autoReview
           + "computer_list_windows, then computer_select_window with the window_id and pid of the window you need. The user is "
           + "asked once to allow that app for this chat (the call waits for their answer; an app they always allow is not "
           + "asked), and control starts on that window. Use the session_id it returns with computer_snapshot, "
-          + "computer_find_control, computer_wait, computer_action and computer_sequence: in an app the user allowed they run "
+          + "computer_list_controls, computer_find_control, computer_wait, computer_action and computer_sequence: in an app the user allowed they run "
           + "without a review per step, so look (computer_snapshot) before you act and check the result after. Control acts "
           + "only on that window; to use another app, select its window the same way. Before your first computer_action, read computer_guide: it gives "
           + "every method's parameters, how to find a control (accessibility index first, vision last) and the fastest way to a "
