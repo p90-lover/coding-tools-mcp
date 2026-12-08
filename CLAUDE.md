@@ -11,7 +11,7 @@
 
 ## Delivery
 
-Follow **GitHub delivery** and **Delivery** in `AGENTS.md`. Keep verified task commits on a reusable branch and join the release owner's batch: one coordinated PR against `main` includes the ready changes, version bump and notes. Do not create a separate PR/build for each small task or follow-up. After required checks pass and the batch merges, the owner dispatches `gh workflow run electron-windows-release.yml --ref main -f publish=true` once. Package on GitHub; do not fall back to a local installer build unless the user explicitly asks. Never start a competing release. Use the coordinated PR, except for `AGENTS.md`'s explicitly authorized unavailable-PR fallback; do not otherwise push directly to `main`.
+Follow **GitHub delivery** and **Delivery** in `AGENTS.md`. Keep verified task commits on a reusable branch and join the release owner's batch: one coordinated PR against `main` includes the ready changes, version bump and notes. Do not create a separate PR/build for each small task or follow-up. After verification and merge, the owner uses GitHub packaging when Actions is available. If an outage, billing restriction or spending limit prevents Actions from running, run applicable checks and the supported package build locally without asking again, as described in `AGENTS.md`. Failed checks and permission denials still block delivery. Never start a competing release. Use the coordinated PR, except for `AGENTS.md`'s explicitly authorized unavailable-PR fallback; do not otherwise push directly to `main`.
 
 ## Required delivery: batch, merge and publish
 
