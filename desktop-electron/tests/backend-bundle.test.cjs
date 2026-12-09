@@ -57,6 +57,7 @@ test("with no bundle the installer's backend is used", () => {
 
 test("an installed bundle becomes the backend and its modules load from the bundle", () => {
   assert.ok(BACKEND_MODULES.includes("antigravity-auth-browser.cjs"), "managed sign-in must ship in the backend closure");
+  assert.ok(BACKEND_MODULES.includes("chat-developer-tools.cjs"), "developer tools must ship in the backend closure");
   const userData = temporary("backend-user");
   const manager = bundles(userData);
   const manifest = manager.install(writeBundle(temporary("backend-src"), "b-1"));

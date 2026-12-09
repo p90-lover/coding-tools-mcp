@@ -63,6 +63,7 @@ const path = require("node:path");
 const { PREVIEW_TOOL_DEFS, PREVIEW_TOOLS, visualizeReference, visualizeFragmentError } = require("./chat-preview.cjs");
 const { SUBAGENT_TOOL_DEFS, SUBAGENT_TOOLS } = require("./subagents.cjs");
 const { CHAT_HISTORY_TOOL_DEFS, CHAT_HISTORY_TOOLS } = require("./chat-history.cjs");
+const { DEVELOPER_TOOL_DEFS, DEVELOPER_TOOLS, callDeveloperTool } = require("./chat-developer-tools.cjs");
 const { IMAGE_TOOL_DEFS } = require("./chat-images.cjs");
 const { MAX_SECRET, MAX_SECRETS, redactHandoffCredentials } = require("./chat-redaction.cjs");
 
@@ -166,6 +167,7 @@ const AGENT_TOOLS = new Set([
   // Not in the worktree, but offered only while the person has an approved SSH host, and every call
   // is judged and confirmed (sshExecCall): see SSH_EXEC below.
   "ssh_exec",
+  ...DEVELOPER_TOOLS,
 ]);
 // The app's own agent tool (not headless's): brings a pane of the chat forward for the user. It is
 // the only way the side panel opens without a click: pages, commands and subagents never open it by
@@ -680,6 +682,7 @@ const CHAT_TOOL_ADDONS = createChatToolRegistry({ agent: AGENT_TOOLS, terminal: 
 const { groups: GROUPS, groupOf } = CHAT_TOOL_ADDONS;
 const LOCAL_TOOL_NAMES = new Set([
   ...PREVIEW_TOOLS, ...SUBAGENT_TOOLS, ...GOAL_TOOLS, ...CHAT_HISTORY_TOOLS, ...WATCH_TOOLS, ...MONITOR_TOOLS,
+  ...DEVELOPER_TOOLS,
   "show_in_chat", "open_plan", "schedule_wakeup", "capture_process", "app_processes", "view_app", "generate_image",
   "computer_guide", "rename_chat", "move_chat", "redact_message", "app_layout", "list_commands", "push_notification", "sleep",
   "ssh_exec",
@@ -1902,8 +1905,7 @@ function createChatAgentTools({
   async function listTools(entry) {
     if (entry.previewOnly) return allowed(entry, "preview") ? [...PREVIEW_TOOL_DEFS] : [];
     const catalog = await requestHeadless(`/api/v1/tools/catalog?workspace_id=${encodeURIComponent(entry.workspaceId)}`, null, { method: "GET" });
-    // The preview's tools are the app's own, not headless's.
-    const own = [...COMMAND_LIST_DEFS, ...(canWatch(entry) ? WATCH_TOOL_DEFS : []), ...(canMonitor(entry) ? MONITOR_TOOL_DEFS : []),
+    const own = [...DEVELOPER_TOOL_DEFS, ...COMMAND_LIST_DEFS, ...(canWatch(entry) ? WATCH_TOOL_DEFS : []), ...(canMonitor(entry) ? MONITOR_TOOL_DEFS : []),
       ...ATTENTION_TOOL_DEFS.filter(tool => tool.name !== "push_notification" || canNotify(entry)),
       ...(allowed(entry, "preview") ? PREVIEW_TOOL_DEFS : []), ...(allowed(entry, "subagents") ? SUBAGENT_TOOL_DEFS : []), ...SHOW_TOOL_DEFS,
       ...(canPlan(entry) ? [OPEN_PLAN_DEF] : []), ...(canWake(entry) ? WAKE_TOOL_DEFS : []), ...(canGoal(entry) ? GOAL_TOOL_DEFS : []),
@@ -2794,6 +2796,7 @@ function createChatAgentTools({
       return inputError("Tool arguments must be a JSON object; nothing was run.");
     }
     const given = params.arguments ?? {};
+    if (DEVELOPER_TOOLS.has(name)) return callDeveloperTool(name, given, inputError);
     if (name === "exec_command" && (typeof given.cmd !== "string" || !given.cmd.trim())) {
       return inputError("exec_command needs a nonempty cmd string (not command); nothing was run.");
     }
