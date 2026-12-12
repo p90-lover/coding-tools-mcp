@@ -11,11 +11,15 @@
 
 ## Delivery
 
-Follow **GitHub delivery** and **Delivery** in `AGENTS.md`. Keep verified task commits on a reusable branch and join the release owner's batch: one coordinated PR against `main` includes the ready changes, version bump and notes. Do not create a separate PR/build for each small task or follow-up. After required checks pass and the batch merges, the owner dispatches `gh workflow run electron-windows-release.yml --ref main -f publish=true` once. Package on GitHub; do not fall back to a local installer build unless the user explicitly asks. Never start a competing release. Use the coordinated PR, except for `AGENTS.md`'s explicitly authorized unavailable-PR fallback; do not otherwise push directly to `main`.
+Follow **GitHub delivery** and **Delivery** in `AGENTS.md`. Keep verified task commits on a reusable branch and join the release owner's batch: one coordinated PR against `main` includes the ready changes, version bump and notes. Do not create a separate PR/build for each small task or follow-up. After verification and merge, the owner uses GitHub packaging when Actions is available. If an outage, billing restriction or spending limit prevents Actions from running, run applicable checks and the supported package build locally without asking again, as described in `AGENTS.md`. Failed checks and permission denials still block delivery. Never start a competing release. Use the coordinated PR, except for `AGENTS.md`'s explicitly authorized unavailable-PR fallback; do not otherwise push directly to `main`.
 
 ## Required delivery: batch, merge and publish
 
 Read and follow `AGENTS.md`, especially **GitHub delivery** and **Delivery: every change ships as a release**. The user has standing authorization for verified commits, pushes, a coordinated batch PR, merges and a published build. Deliver the task through its shared release rather than opening one PR and installer build per task. Preserve explicit opt-outs, failed gates and permission boundaries; report actual blockers. Docs/instructions/CI-only changes need no redundant installer or local restart. For packaged app changes, the user's standing request includes the matching supported local update and necessary controlled restart, followed by verification of the loaded version and changed behavior. Follow `AGENTS.md` for checkpoints, preserving active work, one update owner, explicit opt-outs and real permission boundaries; do not ask for repeated routine permission or bypass a denial.
+
+## Reliable GitNexus checks
+
+Prefer `node scripts/gitnexus-check.mjs impact "symbolName"` and, after staging the intended files, `node scripts/gitnexus-check.mjs detect-changes --scope all` for the required CLI gates. See **Reliable GitNexus checks** in `AGENTS.md` for the pinned runtime, `--repo <worktree>` and recovery. Preserve the reporting and incomplete-result rules below.
 
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
