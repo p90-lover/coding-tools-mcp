@@ -17,6 +17,10 @@ Follow **GitHub delivery** and **Delivery** in `AGENTS.md`. Keep verified task c
 
 Read and follow `AGENTS.md`, especially **GitHub delivery** and **Delivery: every change ships as a release**. The user has standing authorization for verified commits, pushes, a coordinated batch PR, merges and a published build. Deliver the task through its shared release rather than opening one PR and installer build per task. Preserve explicit opt-outs, failed gates and permission boundaries; report actual blockers. Docs/instructions/CI-only changes need no redundant installer or local restart. For packaged app changes, the user's standing request includes the matching supported local update and necessary controlled restart, followed by verification of the loaded version and changed behavior. Follow `AGENTS.md` for checkpoints, preserving active work, one update owner, explicit opt-outs and real permission boundaries; do not ask for repeated routine permission or bypass a denial.
 
+## Reliable GitNexus checks
+
+Prefer `node scripts/gitnexus-check.mjs impact "symbolName"` and, after staging the intended files, `node scripts/gitnexus-check.mjs detect-changes --scope all` for the required CLI gates. See **Reliable GitNexus checks** in `AGENTS.md` for the pinned runtime, `--repo <worktree>` and recovery. Preserve the reporting and incomplete-result rules below.
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 

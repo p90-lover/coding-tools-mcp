@@ -35,6 +35,12 @@
 - Follow the user's direct choices about task scope, order, and other workflow details where this file gives a default. When the user asked for a fix, review it and apply confirmed in-scope changes without another go-ahead. An explicit review-only request remains report-only. Required checks and actual tool permissions still apply.
 - If one step is blocked, finish the independent in-scope work you can still do. Checkpoint and stop only for completion, an explicit stop or plan-only request, or a genuine dependency, permission, safety, or verification gate you cannot resolve. Never bypass a denial or claim that an unverified change works.
 
+## Reliable GitNexus checks
+
+- For the two required graph gates prefer the pinned, graph-only CLI wrapper over the generated launcher or a floating `@latest` download. Run `node scripts/gitnexus-check.mjs impact "symbolName"` before editing. Stage the intended files (Git's `HEAD` diff excludes untracked files), then run `node scripts/gitnexus-check.mjs detect-changes --scope all` before committing. Keep the risk, UNKNOWN and incomplete-result rules below. These are not substitutes for tests.
+- From a sparse checkout you can run the script by its absolute path with `--repo <worktree>`. Check the printed path and HEAD. The script uses the runner checkout's shared `.tools/` for one CLI, one writer and separate indexes per worktree. It refreshes missing or stale graphs with one worker, without updating these instructions. Keep the command running until it exits; do not start duplicate analyses. Use `--refresh` for a damaged owned graph, not to bypass a failed check. A sparse index covers only the materialized files. Use the normal full-text index for search.
+- One-time setup if not already installed: from the main checkout on the project drive run `npm install --prefix .tools/gitnexus-pinned --no-save --no-package-lock --ignore-scripts --legacy-peer-deps --no-audit --no-fund gitnexus@1.6.12` with caches and temp on that drive. On Windows x64 add `--omit=optional @ladybugdb/core-win32-x64@0.18.3` to skip the large optional model downloads while retaining the native engine. Alternatively set `GITNEXUS_CLI` to a working 1.6.12 `dist/cli/index.js`. Do not install globally or edit app dependencies.
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
