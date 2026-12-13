@@ -1,4 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -74,24 +76,72 @@ export function inspectIndex({ repo, storage, home }, { head, files }) {
   return null;
 }
 
+// 1.6.12 can exit zero for an incomplete query. Keep diagnostic output out of the JSON stream.
+function incomplete(result) {
+  const warning = /PARTIAL RESULT:|LISTING CAPPED:|"(?:partial|truncated)":\s*true/;
+  return warning.test(result.stdout) || warning.test(result.stderr);
+}
+
 export function validateResult(command, result, files) {
   if (result.error) throw result.error;
-  const text = result.stdout.trim();
+  const text = result.stdout?.trim() ?? '';
   if (result.status !== 0 || !text) throw new Error(`${command} failed (${result.signal ?? result.status}): ${text}\n${result.stderr}`);
+  if (incomplete(result)) throw new Error(`Incomplete ${command}: ${text}\n${result.stderr}`);
   if (command === 'impact') {
     const data = JSON.parse(text);
     if (!data.target || !data.risk || data.error || data.partial || data.truncated) throw new Error(`Incomplete impact: ${text}`);
   } else {
-    // 1.6.12 prints prose for detect-changes and exits 0 even for a capped listing.
-    if (/PARTIAL RESULT:|LISTING CAPPED:/.test(text)) throw new Error(`Incomplete detect-changes: ${text}`);
-    const count = /^(?:Changes: (\d+) files, \d+ symbols|Diff touched (\d+) file\(s\))/.exec(text);
+    const count = /^(?:Changes: (\d+) files, (\d+) symbols|Diff touched (\d+) file\(s\))/.exec(text);
     if (!count && text !== 'No changes detected.') throw new Error(`Unexpected detect-changes output: ${text}`);
-    if (count?.[2] && files.some(file => source.test(file))) throw new Error(`No source symbols were mapped: ${text}`);
-    if (Number(count?.[1] ?? count?.[2] ?? 0) !== files.length) {
+    if (count && !Number(count[2]) && files.some(file => source.test(file))) throw new Error(`No source symbols were mapped: ${text}`);
+    if (Number(count?.[1] ?? count?.[3] ?? 0) !== files.length) {
       throw new Error(`Git reports ${files.length} changed files in this checkout, but GitNexus disagrees: ${text}`);
     }
   }
   return text;
+}
+
+export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
+  const deadline = Date.now() + 600_000;
+  for (;;) {
+    try {
+      return await acquireFileLock(lock);
+    } catch (error) {
+      if (!(error instanceof FileLockBusyError)) throw error;
+      if (Date.now() >= deadline) throw new Error('Graph writer still busy after 10 minutes. No analysis started; check the current job before retrying.');
+    }
+    // Every contested native attempt starts PowerShell on Windows. Poll cheaply for release;
+    // only GitNexus may validate process identity and reclaim an abandoned lock.
+    console.error('Waiting for the shared graph writer; no new analysis started.');
+    for (let i = 0; i < 15 && existsSync(lock); i++) await wait(2000);
+  }
+}
+
+export function parserSettings(env) {
+  return {
+    GITNEXUS_WORKER_READY_TIMEOUT_MS: env.GITNEXUS_WORKER_READY_TIMEOUT_MS || '60000',
+    GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS: env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS || '180000',
+    GITNEXUS_PARSE_CHUNK_CONCURRENCY: '1',
+    GITNEXUS_PARSE_ROUND_BYTES: String(MiB),
+    // The shared AO workflow source exceeds GitNexus's default 512 KiB cutoff.
+    GITNEXUS_MAX_FILE_SIZE: env.GITNEXUS_MAX_FILE_SIZE || '1024',
+  };
+}
+
+async function analyze(cli, args, { cwd, env }) {
+  const child = spawn(process.execPath, ['--max-old-space-size=1536', cli, ...args], {
+    cwd, env, stdio: ['ignore', 2, 2],
+  });
+  const started = Date.now();
+  const report = () => console.error(`GitNexus analyzer PID ${child.pid} · ${Math.floor((Date.now() - started) / 1000)}s · ${cwd}`);
+  if (child.pid) report();
+  const timer = setInterval(report, 30_000);
+  try {
+    const [status, signal] = await once(child, 'close');
+    if (status !== 0) throw new Error(`GitNexus analyze failed (${signal ?? status}). See analyzer diagnostics above.`);
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 export async function runGraphCheck(argv) {
@@ -111,7 +161,7 @@ export async function runGraphCheck(argv) {
   if (process.platform === 'win32' && /^c:/i.test(realpathSync.native(root))) throw new Error('Graph state must not be stored on C:');
   mkdirSync(tmp, { recursive: true });
   const env = {
-    ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, GITNEXUS_LANG: 'en', GITNEXUS_HOME: home,
+    ...process.env, ...parserSettings(process.env), TEMP: tmp, TMP: tmp, TMPDIR: tmp, GITNEXUS_LANG: 'en', GITNEXUS_HOME: home,
     GITNEXUS_STORAGE_ROOT: path.join(state, 'indexes'), GITNEXUS_CONTENT_RETENTION: 'none',
     GITNEXUS_MEMORY: 'off', GITNEXUS_LBUG_BUFFER_POOL_SIZE: String(512 * MiB),
     GITNEXUS_NO_UPDATE_NOTIFIER: '1', GITNEXUS_LBUG_EXTENSION_INSTALL: 'never',
@@ -122,7 +172,7 @@ export async function runGraphCheck(argv) {
     spawnSync(process.execPath, [file, '--version'], { ...opts, timeout: 30000 }));
   const storageModule = name => import(pathToFileURL(path.resolve(path.dirname(cli), `../storage/${name}.js`)));
   const { storagePathFromRoot } = await storageModule('storage-resolver');
-  const { acquireFileLock } = await storageModule('file-lock');
+  const locks = await storageModule('file-lock');
   const storage = storagePathFromRoot(env.GITNEXUS_STORAGE_ROOT, repo);
   const paths = { repo, storage, home };
   const run = args => spawnSync(process.execPath, ['--max-old-space-size=1536', cli, ...args], opts);
@@ -138,9 +188,13 @@ export async function runGraphCheck(argv) {
   }
   const reason = inspectIndex(paths, before);
   if (reason || values.refresh) {
-    console.error(`Graph refresh: ${reason ?? 'requested'}; waiting for the shared writer.`);
-    const unlock = await acquireFileLock(path.join(state, 'writer.lock'), { retries: 300, retryDelayMs: 2000 });
+    console.error(`Graph refresh: ${reason ?? 'requested'}.`);
+    const unlock = await acquireGraphWriter(path.join(state, 'writer.lock'), locks);
     try {
+      const current = snapshot(repo);
+      if (current.head !== before.head || current.files.join('\0') !== before.files.join('\0')) {
+        throw new Error('Checkout changed while waiting for the writer. No rebuild started; re-run on the final diff.');
+      }
       const pending = inspectIndex(paths, before);
       if (pending || values.refresh) {
         const disk = statfsSync(state);
@@ -148,9 +202,7 @@ export async function runGraphCheck(argv) {
         const args = ['analyze', repo, '--index-only', '--workers', '1', '--skip-fts', '--allow-duplicate-name'];
         if ((values.refresh && pending !== 'missing metadata') || pending === 'missing database' ||
             (!before.files.length && pending?.startsWith('changed or uncovered'))) args.push('--force');
-        const built = run(args);
-        if (built.error) throw built.error;
-        if (built.status !== 0) throw new Error(`GitNexus analyze failed (${built.signal ?? built.status}): ${built.stdout}\n${built.stderr}`);
+        await analyze(cli, args, opts);
         const unresolved = inspectIndex(paths, before);
         if (unresolved) throw new Error(`Index incomplete after refresh: ${unresolved}`);
       }
@@ -161,7 +213,7 @@ export async function runGraphCheck(argv) {
   const args = command === 'impact' ? [command, target, '--direction', 'upstream'] : [command, '--scope', 'all'];
   const query = () => run([...args, '--repo', repo]);
   let result = query();
-  if (/^(PARTIAL RESULT:|LISTING CAPPED:)|"(?:partial|truncated)":\s*true/m.test(result.stdout ?? '')) {
+  if (result.status === 0 && incomplete(result)) {
     console.error('Incomplete graph result; retrying the same read once.');
     result = query();
   }
