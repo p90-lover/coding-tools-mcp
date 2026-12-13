@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { inspectIndex, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
+import { acquireGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
 
 function fixture(t) {
   const parent = path.resolve(import.meta.dirname, '../aiTemp');
@@ -82,12 +82,21 @@ test('checks actual bytes for edited, newly staged, and reverted sources at the 
 
 test('rejects a wrong-worktree zero, mismatched counts and incomplete listings even on exit zero', () => {
   const check = output => validateResult('detect-changes', success(output), ['a.js']);
-  for (const text of ['No changes detected.', 'Changes: 2 files, 3 symbols', 'PARTIAL RESULT: error',
+  for (const text of ['No changes detected.', 'Changes: 2 files, 3 symbols', 'Changes: 1 files, 0 symbols', 'PARTIAL RESULT: error',
     'LISTING CAPPED: counts complete', 'Diff touched 1 file(s) but no indexed symbols overlap those hunks', '']) {
     assert.throws(() => check(text));
   }
   assert.equal(check('Changes: 1 files, 34 symbols\n... and 19 more'), 'Changes: 1 files, 34 symbols\n... and 19 more');
   assert.equal(validateResult('detect-changes', success('No changes detected.'), []), 'No changes detected.');
+});
+
+test('does not certify a partial result on stderr or confuse documentation with missing source symbols', () => {
+  const result = success('Changes: 1 files, 2 symbols');
+  for (const stderr of ['PARTIAL RESULT: failed query', 'LISTING CAPPED: details missing']) {
+    assert.throws(() => validateResult('detect-changes', { ...result, stderr }, ['a.js']), /Incomplete/);
+  }
+  const docs = 'Changes: 1 files, 0 symbols';
+  assert.equal(validateResult('detect-changes', success(docs), ['README.md']), docs);
 });
 
 test('preserves risk and refuses errors, partial impact and interrupted processes', () => {
@@ -96,6 +105,39 @@ test('preserves risk and refuses errors, partial impact and interrupted processe
   for (const risk of ['UNKNOWN', 'CRITICAL', 'HIGH']) assert.equal(JSON.parse(check({ ...impact, risk })).risk, risk);
   for (const field of ['error', 'partial', 'truncated']) assert.throws(() => check({ ...impact, [field]: true }));
   assert.throws(() => validateResult('impact', { status: null, signal: 'SIGTERM', stdout: '', stderr: '' }, []), /SIGTERM/);
+});
+
+test('waits without hammering the native lock and still requires a verified acquisition', async t => {
+  const lock = path.join(fixture(t).root, 'fake-writer');
+  writeFileSync(lock, 'held');
+  class Busy extends Error {}
+  let attempts = 0, polls = 0;
+  const release = () => {};
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    assert.equal(file, lock);
+    if (++attempts < 3) throw new Busy();
+    return release;
+  } };
+  const unlock = await acquireGraphWriter(lock, locks, async ms => {
+    assert.equal(ms, 2000);
+    if (++polls === 17) rmSync(lock);
+  });
+  assert.equal(attempts, 3, 'periodic stale check and prompt acquisition after release');
+  assert.equal(polls, 17);
+  assert.equal(unlock, release);
+  locks.acquireFileLock = async () => { throw new Error('permission denied'); };
+  await assert.rejects(acquireGraphWriter(lock, locks), /permission denied/);
+});
+
+test('the direct CLI bounds parser startup, prefetch and idle time without shrinking file coverage', () => {
+  const settings = parserSettings({});
+  assert.equal(settings.GITNEXUS_WORKER_READY_TIMEOUT_MS, '60000');
+  assert.equal(settings.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS, '180000');
+  assert.equal(settings.GITNEXUS_PARSE_CHUNK_CONCURRENCY, '1');
+  assert.equal(settings.GITNEXUS_PARSE_ROUND_BYTES, '1048576');
+  assert.equal(settings.GITNEXUS_MAX_FILE_SIZE, '1024');
+  const overrides = { GITNEXUS_MAX_FILE_SIZE: '1536', GITNEXUS_WORKER_READY_TIMEOUT_MS: '90000', GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS: '220000' };
+  assert.deepEqual(parserSettings(overrides), { ...settings, ...overrides });
 });
 
 test('rejects unsupported scopes or commands instead of weakening the gate', async () => {
