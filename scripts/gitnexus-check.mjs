@@ -186,8 +186,7 @@ export async function runGraphCheck(argv) {
       console.error(warning);
     }
   }
-  const reason = inspectIndex(paths, before);
-  if (reason || values.refresh) {
+  const refresh = async (reason, force) => {
     console.error(`Graph refresh: ${reason ?? 'requested'}.`);
     const unlock = await acquireGraphWriter(path.join(state, 'writer.lock'), locks);
     try {
@@ -196,11 +195,11 @@ export async function runGraphCheck(argv) {
         throw new Error('Checkout changed while waiting for the writer. No rebuild started; re-run on the final diff.');
       }
       const pending = inspectIndex(paths, before);
-      if (pending || values.refresh) {
+      if (pending || force) {
         const disk = statfsSync(state);
         if (disk.bavail * disk.bsize < 3072 * MiB) throw new Error('Less than 3 GiB free for a graph refresh. No rebuild started.');
         const args = ['analyze', repo, '--index-only', '--workers', '1', '--skip-fts', '--allow-duplicate-name'];
-        if ((values.refresh && pending !== 'missing metadata') || pending === 'missing database' ||
+        if ((force && pending !== 'missing metadata') || pending === 'missing database' ||
             (!before.files.length && pending?.startsWith('changed or uncovered'))) args.push('--force');
         await analyze(cli, args, opts);
         const unresolved = inspectIndex(paths, before);
@@ -209,11 +208,19 @@ export async function runGraphCheck(argv) {
     } finally {
       await unlock();
     }
-  }
-  const args = command === 'impact' ? [command, target, '--direction', 'upstream'] : [command, '--scope', 'all'];
-  const query = () => run([...args, '--repo', repo]);
+  };
+  const reason = inspectIndex(paths, before);
+  if (reason || values.refresh) await refresh(reason, values.refresh);
+  const query = () => command === 'impact'
+    ? run([command, target, '--direction', 'upstream', '--repo', repo])
+    : spawnSync(process.execPath, ['--max-old-space-size=1536', path.join(import.meta.dirname, 'gitnexus-check-changes.mjs'), cli], opts);
   let result = query();
-  if (result.status === 0 && incomplete(result)) {
+  if (command === 'detect-changes' && result.status === 2 && !values.refresh &&
+      result.stderr.includes('GitNexus symbol coverage mismatch:')) {
+    if (inspectIndex(paths, before)) throw new Error('Source or index changed during coverage verification. Re-run on the final diff.');
+    await refresh('symbol coverage mismatch; rebuilding once from the parse cache', true);
+    result = query();
+  } else if ((result.status === 0 || result.status === 1) && incomplete(result)) {
     console.error('Incomplete graph result; retrying the same read once.');
     result = query();
   }
