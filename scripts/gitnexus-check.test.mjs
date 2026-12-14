@@ -99,6 +99,33 @@ test('does not certify a partial result on stderr or confuse documentation with 
   assert.equal(validateResult('detect-changes', success(docs), ['README.md']), docs);
 });
 
+test('detects omitted hunk symbols even when the file count and all reported flags look clean', async () => {
+  const { coverageGap } = await import('./gitnexus-check-changes.mjs');
+  const hunks = new Map([['a.js', [3]], ['b.js', [8]], ["user's file.js", [1]]]);
+  const report = { summary: { changed_files: 3, changed_count: 1 }, changed_symbols: [{ id: 'shown' }] };
+  const backend = { async executeCypher(repo, statement, params) {
+    assert.equal(repo, 'worktree');
+    assert.ok(!statement.includes("user's file.js"));
+    assert.deepEqual(Object.values(params), [...hunks.keys()]);
+    return [
+      { file: 'a.js', id: 'shown', lo: 1, hi: 5 },
+      { file: 'b.js', id: 'missing', lo: 8, hi: 9 },
+      { file: "user's file.js", id: 'untouched', lo: 2, hi: 9 },
+    ];
+  } };
+  const check = () => coverageGap(backend, 'worktree', report, hunks, ([line], lo, hi) => lo <= line && line <= hi);
+  assert.match(await check(), /b\.js/);
+  report.changed_symbols.push({ id: 'missing' });
+  assert.match(await check(), /count/);
+  report.summary.changed_count++;
+  assert.equal(await check(), null, 'a comment outside every symbol does not require an invented match');
+  report.changed_symbols.push({ id: 'extra' });
+  report.summary.changed_count++;
+  assert.match(await check(), /unexpected/);
+  backend.executeCypher = async () => ({ error: 'graph unavailable' });
+  await assert.rejects(check, /graph unavailable/);
+});
+
 test('preserves risk and refuses errors, partial impact and interrupted processes', () => {
   const impact = { target: { name: 'check' }, risk: 'UNKNOWN' };
   const check = data => validateResult('impact', success(JSON.stringify(data)), []);
