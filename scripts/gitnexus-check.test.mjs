@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { acquireGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
+
+function fixture(t) {
+  const parent = path.resolve(import.meta.dirname, '../aiTemp');
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(path.join(parent, 'gitnexus test '));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'checkout');
+  const home = path.join(root, 'registry');
+  const storage = path.join(root, 'index');
+  for (const dir of [repo, home, storage]) mkdirSync(dir);
+  const head = 'a'.repeat(40);
+  const files = ['change.cjs'];
+  const meta = {
+    repoPath: repo, storagePath: storage, lastCommit: head, runnerIdentity: { cliVersion: '1.6.12' },
+    capabilities: { graph: { status: 'available' } }, stats: { nodes: 8 },
+    fileHashes: { 'change.cjs': createHash('sha256').update('v1').digest('hex') },
+    indexCoverage: { dirtyPaths: files },
+  };
+  const save = () => writeFileSync(path.join(storage, 'gitnexus.json'), JSON.stringify(meta));
+  save();
+  writeFileSync(path.join(home, 'registry.json'), JSON.stringify([{ path: repo, storagePath: storage, lastCommit: head }]));
+  writeFileSync(path.join(storage, 'lbug'), 'not empty');
+  writeFileSync(path.join(repo, files[0]), 'v1');
+  return { root, repo, home, storage, meta, save, check: (changes = {}) =>
+    inspectIndex({ repo, storage, home }, { head, files, ...changes }) };
+}
+
+const success = stdout => ({ status: 0, stdout, stderr: '' });
+
+test('skips a broken preferred runner but never silently replaces an explicit override', t => {
+  const { root } = fixture(t);
+  const paths = ['.tools/gitnexus-pinned', '.'].map(dir => path.join(root, dir, 'node_modules/gitnexus/dist/cli/index.js'));
+  for (const file of paths) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '');
+  }
+  const probe = file => file === paths[0] ? { status: 1, stderr: 'Cannot find package commander' } : success('1.6.12\n');
+  assert.equal(resolveCli(root, undefined, probe), paths[1]);
+  assert.throws(() => resolveCli(root, paths[0], probe), /commander/);
+  assert.throws(() => resolveCli(root, undefined, () => success('1.6.9')), /No working GitNexus/);
+});
+
+test('metadata alone, an empty DB, or a missing registry cannot certify a graph', t => {
+  const { storage, home, check } = fixture(t);
+  assert.equal(check(), null);
+  rmSync(path.join(home, 'registry.json'));
+  assert.equal(check(), 'missing registration');
+  writeFileSync(path.join(storage, 'lbug'), '');
+  assert.equal(check(), 'missing database');
+  rmSync(path.join(storage, 'lbug'));
+  assert.equal(check(), 'missing database');
+  rmSync(path.join(storage, 'gitnexus.json'));
+  assert.equal(check(), 'missing metadata');
+});
+
+test('stale and interrupted graphs require refresh, but foreign ownership stops the writer', t => {
+  const { meta, save, check } = fixture(t);
+  assert.match(check({ head: 'b'.repeat(40) }), /stale/);
+  meta.lastCommit = '';
+  save();
+  assert.match(check(), /unfinished/);
+  meta.repoPath = path.join(meta.repoPath, 'sibling');
+  save();
+  assert.throws(check, /refusing to overwrite/);
+});
+
+test('checks actual bytes for edited, newly staged, and reverted sources at the same HEAD', t => {
+  const { repo, check } = fixture(t);
+  assert.equal(check(), null);
+  writeFileSync(path.join(repo, 'added.ts'), 'new');
+  assert.match(check({ files: ['added.ts'] }), /added.ts/);
+  writeFileSync(path.join(repo, 'change.cjs'), 'v2');
+  assert.match(check(), /change.cjs/);
+  assert.match(check({ files: [] }), /change.cjs/);
+});
+
+test('rejects a wrong-worktree zero, mismatched counts and incomplete listings even on exit zero', () => {
+  const check = output => validateResult('detect-changes', success(output), ['a.js']);
+  for (const text of ['No changes detected.', 'Changes: 2 files, 3 symbols', 'Changes: 1 files, 0 symbols', 'PARTIAL RESULT: error',
+    'LISTING CAPPED: counts complete', 'Diff touched 1 file(s) but no indexed symbols overlap those hunks', '']) {
+    assert.throws(() => check(text));
+  }
+  assert.equal(check('Changes: 1 files, 34 symbols\n... and 19 more'), 'Changes: 1 files, 34 symbols\n... and 19 more');
+  assert.equal(validateResult('detect-changes', success('No changes detected.'), []), 'No changes detected.');
+});
+
+test('does not certify a partial result on stderr or confuse documentation with missing source symbols', () => {
+  const result = success('Changes: 1 files, 2 symbols');
+  for (const stderr of ['PARTIAL RESULT: failed query', 'LISTING CAPPED: details missing']) {
+    assert.throws(() => validateResult('detect-changes', { ...result, stderr }, ['a.js']), /Incomplete/);
+  }
+  const docs = 'Changes: 1 files, 0 symbols';
+  assert.equal(validateResult('detect-changes', success(docs), ['README.md']), docs);
+});
+
+test('detects omitted hunk symbols even when the file count and all reported flags look clean', async () => {
+  const { coverageGap } = await import('./gitnexus-check-changes.mjs');
+  const hunks = new Map([['a.js', [3]], ['b.js', [8]], ["user's file.js", [1]]]);
+  const report = { summary: { changed_files: 3, changed_count: 1 }, changed_symbols: [{ id: 'shown' }] };
+  const backend = { async executeCypher(repo, statement, params) {
+    assert.equal(repo, 'worktree');
+    assert.ok(!statement.includes("user's file.js"));
+    assert.deepEqual(Object.values(params), [...hunks.keys()]);
+    return [
+      { file: 'a.js', id: 'shown', lo: 1, hi: 5 },
+      { file: 'b.js', id: 'missing', lo: 8, hi: 9 },
+      { file: "user's file.js", id: 'untouched', lo: 2, hi: 9 },
+    ];
+  } };
+  const check = () => coverageGap(backend, 'worktree', report, hunks, ([line], lo, hi) => lo <= line && line <= hi);
+  assert.match(await check(), /b\.js/);
+  report.changed_symbols.push({ id: 'missing' });
+  assert.match(await check(), /count/);
+  report.summary.changed_count++;
+  assert.equal(await check(), null, 'a comment outside every symbol does not require an invented match');
+  report.changed_symbols.push({ id: 'extra' });
+  report.summary.changed_count++;
+  assert.match(await check(), /unexpected/);
+  backend.executeCypher = async () => ({ error: 'graph unavailable' });
+  await assert.rejects(check, /graph unavailable/);
+});
+
+test('preserves risk and refuses errors, partial impact and interrupted processes', () => {
+  const impact = { target: { name: 'check' }, risk: 'UNKNOWN' };
+  const check = data => validateResult('impact', success(JSON.stringify(data)), []);
+  for (const risk of ['UNKNOWN', 'CRITICAL', 'HIGH']) assert.equal(JSON.parse(check({ ...impact, risk })).risk, risk);
+  for (const field of ['error', 'partial', 'truncated']) assert.throws(() => check({ ...impact, [field]: true }));
+  assert.throws(() => validateResult('impact', { status: null, signal: 'SIGTERM', stdout: '', stderr: '' }, []), /SIGTERM/);
+});
+
+test('waits without hammering the native lock and still requires a verified acquisition', async t => {
+  const lock = path.join(fixture(t).root, 'fake-writer');
+  writeFileSync(lock, 'held');
+  class Busy extends Error {}
+  let attempts = 0, polls = 0;
+  const release = () => {};
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    assert.equal(file, lock);
+    if (++attempts < 3) throw new Busy();
+    return release;
+  } };
+  const unlock = await acquireGraphWriter(lock, locks, async ms => {
+    assert.equal(ms, 2000);
+    if (++polls === 17) rmSync(lock);
+  });
+  assert.equal(attempts, 3, 'periodic stale check and prompt acquisition after release');
+  assert.equal(polls, 17);
+  assert.equal(unlock, release);
+  locks.acquireFileLock = async () => { throw new Error('permission denied'); };
+  await assert.rejects(acquireGraphWriter(lock, locks), /permission denied/);
+});
+
+test('the direct CLI bounds parser startup, prefetch and idle time without shrinking file coverage', () => {
+  const settings = parserSettings({});
+  assert.equal(settings.GITNEXUS_WORKER_READY_TIMEOUT_MS, '60000');
+  assert.equal(settings.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS, '180000');
+  assert.equal(settings.GITNEXUS_PARSE_CHUNK_CONCURRENCY, '1');
+  assert.equal(settings.GITNEXUS_PARSE_ROUND_BYTES, '1048576');
+  assert.equal(settings.GITNEXUS_MAX_FILE_SIZE, '1024');
+  const overrides = { GITNEXUS_MAX_FILE_SIZE: '1536', GITNEXUS_WORKER_READY_TIMEOUT_MS: '90000', GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS: '220000' };
+  assert.deepEqual(parserSettings(overrides), { ...settings, ...overrides });
+});
+
+test('rejects unsupported scopes or commands instead of weakening the gate', async () => {
+  await assert.rejects(runGraphCheck(['detect-changes', '--scope', 'unstaged']), /Usage/);
+  await assert.rejects(runGraphCheck(['impact']), /Usage/);
+  await assert.rejects(runGraphCheck(['clean']), /Usage/);
+});
