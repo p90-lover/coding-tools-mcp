@@ -172,6 +172,7 @@ function fixture(options = {}) {
       assert.equal(input.operationHeld, true, "one outer operation owns both accounts");
       input.assertCurrent?.();
       const partition = input.target.partition, profile = profiles[partition];
+      if (input.selectWorkspace) calls.push(["select-workspace-flag", partition]);
       assert.equal(input.expectedContext.userId, profile.userId);
       assert.equal(input.expectedContext.workspaceId, workspaceId);
       if (input.existingOnly) {
@@ -222,6 +223,17 @@ test("workspace authority requires an exact server role and a workspace structur
   for (const context of [{ workspaceStructure: "personal", workspaceRole: "account-owner" },
     { workspaceStructure: "workspace", workspaceRole: "standard-user", planType: "pro", workspaceName: "Owner" },
     { workspaceStructure: "workspace", workspaceRole: "owner" }]) assert.equal(isWorkspaceAdmin(context), false);
+});
+
+test("a workspace owner creating on its own account selects the intended workspace", async () => {
+  const f = fixture();
+  f.input.target = { partition: "persist:owner" };
+  const result = await f.run();
+  assert.equal(result.connected, true);
+  assert.deepEqual(f.calls.filter(call => ["create", "publish", "connect-member"].includes(call[0])), [
+    ["create", "persist:owner"],
+  ]);
+  assert(f.calls.some(call => call[0] === "select-workspace-flag" && call[1] === "persist:owner"));
 });
 
 test("same-workspace owner is preferred, publishes there, and connects the original member", async () => {
