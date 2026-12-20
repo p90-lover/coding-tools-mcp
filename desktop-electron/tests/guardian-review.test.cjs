@@ -339,3 +339,48 @@ test("a ChatGPT usage-limit refusal on Guardian is not retried, marks Guardian u
   await review(request);
   assert.equal(reviews, 3, "after cooldown expires the original account is checked again");
 });
+
+test("a Codex that cannot start (missing or quarantined) reads as unavailable, not as no decision", async (t) => {
+  // Bug hunt 2026-11-24 R4: a spawn ENOENT arrives as the child's error event, and stop() rejected
+  // the pending call with a plain Error, so the ENOENT check never matched: every review returned
+  // "no decision" and the judge fallback that needs guardianUnavailable never ran.
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "guardian-review-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const review = createGuardianReview({ platform: "win32", stateDir: path.join(root, "state"), executable: () => path.join(root, "codex.exe"),
+    env: {}, prepareAccount: async () => ({ accessToken: "fixture", chatgptAccountId: "fixture-account" }),
+    spawnProcess() {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.kill = () => {};
+      setImmediate(() => child.emit("error", Object.assign(new Error("spawn codex.exe ENOENT"), { code: "ENOENT" })));
+      return child;
+    },
+  });
+  t.after(() => review.close());
+  const approval = { source: "ao", kind: "command", tool: "PowerShell", cwd: root, command: "Write-Output 'fixture'" };
+  const verdict = await review({ approval, folder: root, task: "The user asks to show the text fixture." });
+  assert.equal(verdict.guardianUnavailable, true, JSON.stringify(verdict));
+});
+
+test("Guardian reads the sign-in of the Codex home the app gives its agents", async () => {
+  // Bug hunt 2026-11-24 S10b: authFile was ~/.codex/auth.json whatever CODEX_HOME was, so a DEV
+  // profile (whose Codex home is its own) reviewed with the production ChatGPT account.
+  const main = await fs.readFile(path.join(__dirname, "../electron/main.cjs"), "utf8");
+  assert.match(main, /authFile: path\.join\(LAUNCHER_PROFILE\.codexHome, "auth\.json"\)/);
+  assert.doesNotMatch(main, /authFile: path\.join\(app\.getPath\("home"\), "\.codex"/);
+});
+
+test("profiles a quit left behind are removed when the next run opens its first server", async (t) => {
+  // Bug hunt 2026-11-24 R5: will-quit does not wait for close(), so a quit soon after a review left
+  // its private Codex profile (with its sign-in) behind, and nothing ever removed it.
+  const { root, review, request } = await fixture(t);
+  await fs.mkdir(path.join(root, "state", "review-leftover", "sessions"), { recursive: true });
+  await fs.writeFile(path.join(root, "state", "review-leftover", "auth.json"), "{}");
+  await fs.writeFile(path.join(root, "state", "keep.txt"), "not a profile");
+  assert.equal((await review(request)).action, "allow");
+  const left = await fs.readdir(path.join(root, "state"));
+  assert.ok(!left.includes("review-leftover"), JSON.stringify(left));
+  assert.ok(left.includes("keep.txt"), "only review profiles are removed");
+  assert.equal(left.filter((name) => name.startsWith("review-")).length, 1, "the live server's profile stays");
+});

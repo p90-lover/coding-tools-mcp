@@ -15822,3 +15822,212 @@ test("startRun and resumeInterrupted settle an expired-grant running turn via ob
     assert.ok(calls.includes("/api/v1/ao/grant"), "a fresh grant for the current build is requested");
   } finally { workflow.dispose(); }
 });
+
+test("Full access answers a request again when its first answer could not be sent", async () => {
+  // Bug hunt 2026-11-24 W3: autoAnswerStale marked a request answered before sending, and a failed
+  // send (AO's busy writer, a timeout) left the agent parked on it for good.
+  const mission = { id: "run", workspace_id: "ws", revision: 3, execution_mode: "single",
+    grant: { executable_sha256: "a".repeat(64) }, nodes: [{ id: "worker", role: "worker", state: "running", parents: [],
+      route: { harness_id: "ao:claude-code", model: "cpa/test-model", approval_policy: "never", approvals_reviewer: "user" },
+      receipt: { thread_id: "session", request_key: "key" } }] };
+  const request = { approval_id: "status", source: "ao", kind: "command", tool: "Bash", command: "git status",
+    since: "2026-11-02T00:00:00.000Z", decisions: [{ id: "yes", kind: "allow_once" }, { id: "no", kind: "reject_once" }] };
+  const attempts = [], resolved = [];
+  const workflow = createAgentOrchestratorWorkflow({
+    now: () => Date.parse("2026-11-03T00:00:00.000Z"),
+    findCodexExecutable: () => process.execPath,
+    resolveHarness: async () => ({ executable: process.execPath, expected_sha256: "a".repeat(64) }),
+    requestHeadless: async endpoint => endpoint.endsWith("/read")
+      ? { ok: true, runs: [mission], worker_capacity: { run: 1 } } : { ok: true, run: mission },
+    aoHarness: {
+      observe: async () => ({ status: "working", turnId: "turn", turnState: "running", approvals: resolved.length ? [] : [request] }),
+      resolveApproval: async (_session, id, decision) => {
+        attempts.push(id);
+        if (attempts.length === 1) throw new Error("AO is busy (503)");
+        resolved.push([id, decision]);
+        return { ok: true };
+      },
+    },
+    confirm: async () => true,
+  });
+  try {
+    await workflow.call("start_run", { workspaceId: "ws", runId: "run" });
+    for (let tries = 0; tries < 400 && !resolved.length; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(attempts.length >= 2, `tried again after the failed send (${attempts.length} attempts)`);
+    assert.deepEqual(resolved, [["status", "yes"]]);
+  } finally {
+    mission.nodes[0].state = "finished";
+    workflow.dispose();
+  }
+});
+
+test("a team chat's waiting rename keeps waiting when a read of its runs fails", async () => {
+  // Bug hunt 2026-11-24 W1: whenTaskIdle treated a failed read as "no open run" and applied the edit
+  // at once, voiding the team's grant: every later worker was refused ("AO graph or revision changed").
+  const { world, workflow, advance, gate } = wakeChat();
+  try {
+    const team = { id: "r2", workspace_id: "ws-1", project_id: "task-1", execution_mode: "team", cancelled: false, team: { id: "team-1", revision: 1 }, nodes: [
+      { id: "lead", role: "planner", parents: [], state: "running", history: [], receipt: { thread_id: "sess-2" } },
+      { id: "work", role: "worker", parents: ["lead"], state: "pending", history: [], receipt: {} }] };
+    world.runs.push(team);
+    const edits = world.edits.length;
+    const waiting = await workflow.chatTitleTool({ workspaceId: "ws-1", session: "sess-2", title: "Ship the release notes" });
+    assert.equal(waiting.renamed, false);
+    await goalSettle();
+    const failed = Promise.reject(new Error("AO is busy"));
+    failed.catch(() => {});
+    gate.read = failed;
+    await advance(20_000);
+    await goalSettle();
+    assert.equal(world.edits.length, edits, "an unread run is not an idle one");
+    gate.read = null;
+    team.nodes[1].state = "running";
+    await advance(20_000);
+    await goalSettle(() => world.edits.length > edits);
+    assert.equal(world.tasks.find((entry) => entry.id === "task-1").title, waiting.title, "applied once the read shows nothing left to reserve");
+  } finally { workflow.dispose(); }
+});
+
+test("a steer waiting on a request does not go in when a later look at the agent fails", async () => {
+  // Bug hunt 2026-11-24 W2: an observe that failed inside the wait read as "nothing asked", so the
+  // steer went into a turn still waiting on an approval, which wedges AO's chat for minutes.
+  const route = { harness_id: "ao:claude-code", model: "cpa/test-model" };
+  const task = { id: "task-1", title: "Fix auth", description: "first ask", state: "in_progress", clauses: [] };
+  const world = chatWorld({ tasks: [task], runs: [{ id: "r1", project_id: "task-1", cancelled: false,
+    nodes: [{ id: "one", role: "planner", state: "running", route, receipt: { thread_id: "sess-1" } }] }] });
+  let clock = 1_000_000, observed = 0;
+  const steered = [];
+  const pending = [{ approval_id: "a1", kind: "tool", tool: "mcp__coding-tools__read_output" }];
+  const workflow = createAgentOrchestratorWorkflow({
+    requestHeadless: world.requestHeadless, now: () => clock,
+    setTimer: (resolve, ms) => { clock += ms; resolve(); return 0; },
+    aoHarness: {
+      observe: async () => {
+        observed += 1;
+        if (observed === 2) throw new Error("AO timed out");
+        return { turnId: "t1", turnState: "running", status: "working", lastActivityAt: clock, timeline: [], approvals: pending };
+      },
+      steer: async (session, text) => { steered.push([session, text]); return { steered: true }; },
+    },
+  });
+  const result = await workflow.call("chat_steer", { workspaceId: "ws-1", taskId: "task-1", message: "check the logs too" });
+  assert.equal(result.steered, false);
+  assert.equal(result.waiting, true);
+  assert.deepEqual(steered, [], "never steered into the waiting request");
+});
+
+test("a reviewer model that hangs leaves time for the next one and is benched", async () => {
+  // Bug hunt 2026-11-24 R1: the review window's signal replaced the per-model timeout, so a hung
+  // codex-auto-review used the whole 45 s window: the card's own model was never asked, and the hung
+  // one was never benched (its abort read as the window's), so every retry hung on it again.
+  const route = { harness_id: "ao:claude-code", provider_id: "agent-orchestrator", account_id: "ao-local", model: "cpa/test-model",
+    permission_profile: ":ao-default", native_permission_profile: ":workspace", approval_policy: "on-request", approvals_reviewer: "auto_review" };
+  const decisions = [{ id: "yes", kind: "allow_once", label: "Allow" }, { id: "no", kind: "reject_once", label: "Reject" }];
+  const request = { approval_id: "poll", source: "ao", kind: "command", tool: "PowerShell", command: "python tools/poll.py", summary: "poll", decisions };
+  const mission = { id: "run", workspace_id: "ws", revision: 3, execution_mode: "single", grant: { executable_sha256: "a".repeat(64) }, nodes: [
+    { id: "one", role: "planner", state: "running", parents: [], route, receipt: { thread_id: "session-1", request_key: "k" } }] };
+  const asked = [], resolved = [];
+  const realTimeout = AbortSignal.timeout;
+  // The review's clock is real time here; shrink every timeout 100x so the 45 s window is 450 ms.
+  AbortSignal.timeout = (ms) => realTimeout.call(AbortSignal, Math.max(1, Math.floor(ms / 100)));
+  const workflow = createAgentOrchestratorWorkflow({
+    findCodexExecutable: () => process.execPath,
+    resolveHarness: async () => ({ executable: process.execPath, expected_sha256: "a".repeat(64) }),
+    cpaConnection: () => ({ baseUrl: "http://127.0.0.1:8317", proxyApiKey: "fixture" }),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/models")) return { ok: true, json: async () => ({ data: [{ id: "test-model" }, { id: "codex-auto-review" }] }) };
+      const model = JSON.parse(init.body).model;
+      asked.push(model);
+      if (model === "codex-auto-review") {
+        return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true }));
+      }
+      return { ok: true, json: async () => ({ choices: [{ message: { content: '{"outcome":"allow","rationale":"reads a status file"}' } }] }) };
+    },
+    requestHeadless: async (endpoint) => endpoint.endsWith("/read") ? { ok: true, runs: [mission], worker_capacity: { run: 1 } } : { ok: true, run: mission },
+    aoHarness: {
+      observe: async () => ({ status: "working", turnId: "t", turnState: "running", approvals: resolved.length ? [] : [request] }),
+      resolveApproval: async (session, requestId, decisionId) => { resolved.push(decisionId); return { ok: true }; },
+    },
+    confirm: async () => true,
+  });
+  try {
+    // With "Let the model judge" on, the chat's own model is the next reviewer after Auto Review.
+    await workflow.call("chat_model_judges", { enabled: true });
+    await workflow.call("start_run", { workspaceId: "ws", runId: "run" });
+    for (let tries = 0; tries < 300 && !resolved.length; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(asked.slice(0, 2), ["codex-auto-review", "test-model"], `the next model is asked within the same review (${asked.join(", ")})`);
+    assert.deepEqual(resolved, ["yes"]);
+  } finally {
+    AbortSignal.timeout = realTimeout;
+    mission.nodes[0].state = "finished";
+    workflow.dispose();
+  }
+});
+
+test("Autobot's model fallback never allows high-risk or unauthorized requests on its own", async () => {
+  // Bug hunt 2026-11-24 R2: with Guardian unavailable, Autobot asked the model without the fallback
+  // judge's rule, so {risk_level: "high", user_authorization: "unknown", outcome: "allow"} was sent
+  // as an allow, against FALLBACK_JUDGE_ALLOWS ("never approved by a model on its own").
+  const root = process.cwd();
+  const route = { harness_id: "ao:claude-code", model: "cpa/test-model", permission_profile: ":ao-default",
+    native_permission_profile: ":workspace", approval_policy: "on-request", approvals_reviewer: "user" };
+  const request = { approval_id: "risky", source: "ao", kind: "command", command: "npm publish --access public", cwd: root,
+    tool: "Bash", turn_id: "t", decisions: [{ id: "yes", kind: "allow_once" }, { id: "no", kind: "reject_once" }] };
+  const mission = { id: "run", workspace_id: "ws", project_id: "chat", execution_mode: "single", nodes: [
+    { id: "one", role: "planner", state: "running", route, receipt: { thread_id: "session-1", request_key: "k" } }] };
+  const resolved = [], asked = [];
+  let answer = { risk_level: "high", user_authorization: "unknown", outcome: "allow", rationale: "looks fine" };
+  const workflow = createAgentOrchestratorWorkflow({
+    confirm: async () => true,
+    cpaConnection: () => ({ baseUrl: "http://127.0.0.1:8317", proxyApiKey: "fixture" }),
+    requestHeadless: async endpoint => endpoint.endsWith("/read") ? { ok: true, runs: [mission] }
+      : { operation: { state: "completed", result: { ok: true, task: { id: "chat", description: "Publish when I say so" } } } },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/models")) return { ok: true, json: async () => ({ data: [{ id: "test-model" }, { id: "codex-auto-review" }] }) };
+      asked.push(JSON.parse(init.body).model);
+      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(answer) } }] }) };
+    },
+    aoHarness: {
+      observe: async () => ({ status: "working", turnId: "t", turnState: "running", approvals: resolved.length ? [] : [request] }),
+      sessionWorkspace: async () => ({ root }),
+      resolveApproval: async (session, id, decision) => { resolved.push(decision); return { ok: true }; },
+    },
+  });
+  const scope = { workspaceId: "ws", taskId: "chat" };
+  try {
+    await workflow.call("chat_model_judges", { enabled: true });
+    assert.equal((await workflow.configureChatAutobot({ ...scope, selected: ["location"] })).enabled, true);
+    await workflow.call("observe", { workspaceId: "ws", runId: "run", nodeId: "one" });
+    for (let tries = 0; tries < 100 && !asked.length; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let tries = 0; tries < 20; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(asked.length > 0, "the model was asked");
+    assert.notDeepEqual(resolved, ["yes"], "a high-risk, unauthorized request is never allowed by the model alone");
+    // A low-risk request the user clearly asked for is still allowed through the same fallback.
+    answer = { risk_level: "low", user_authorization: "high", outcome: "allow", rationale: "the user asked to publish" };
+    request.approval_id = "safe";
+    request.command = "npm run lint";
+    resolved.length = 0;
+    await workflow.call("observe", { workspaceId: "ws", runId: "run", nodeId: "one" });
+    for (let tries = 0; tries < 100 && !resolved.length; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(resolved, ["yes"]);
+  } finally { workflow.dispose(); }
+});
+
+test("a compaction that never reports completion stops holding the chat after its deadline", async () => {
+  // Bug hunt 2026-11-24 W6: a compaction the provider failed internally (its controller still up)
+  // read "in_progress" forever, so every send, queued message, wake-up and schedule waited for good.
+  let observations = 0;
+  const { world, workflow, advance, queue } = queueChat({ state: "finished", aoHarness: {
+    compact: async () => ({ compactedAt: "earlier" }),
+    compactionStatus: async () => { observations += 1; return { status: "in_progress" }; },
+  } });
+  try {
+    await workflow.call("compact_chat", { workspaceId: "ws-1", taskId: "task-1" });
+    await workflow.call("chat_queue", { workspaceId: "ws-1", taskId: "task-1", action: "add", item: { what: "Message", message: "continue after compaction" } });
+    for (let minute = 0; minute < 20; minute += 1) await advance(60_000);
+    assert.equal((await queue()).length, 1, "a compaction still within its deadline keeps the chat waiting");
+    for (let minute = 0; minute < 15; minute += 1) await advance(60_000);
+    assert.equal(world.updates.length, 1, "past its deadline the chat takes the queued message");
+    assert.deepEqual(await queue(), []);
+  } finally { workflow.dispose(); }
+});

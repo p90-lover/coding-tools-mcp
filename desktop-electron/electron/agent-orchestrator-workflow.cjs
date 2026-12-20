@@ -5444,6 +5444,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   // Codex's reviewer thinks before it answers (GPT-5.4 Thinking, low): at 25 s it timed out often
   // enough that reviews fell back to a paid model.
   const REVIEW_BUDGET_MS = 45_000;
+  // The part of what is left of the window one reviewer model may use while others are still to try.
+  const REVIEW_MODEL_SHARE = 0.6;
   const reviewWindows = new Set();
   function withinReview(operation, isCurrent = () => true, budget = REVIEW_BUDGET_MS) {
     const controller = new AbortController();
@@ -5851,9 +5853,15 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   async function askApproverSteps(input, clock = stepClock(now)) {
     const { approver, mission, approval, partial = false, judge = false, check = () => {}, signal, verifyCurrent = async () => {} } = input;
     check();
+    // Autobot asks the model only once Guardian is unavailable: that answer is a fallback judge's, and
+    // FALLBACK_JUDGE_ALLOWS applies to it as to any other (a high-risk or unauthorized allow is denied).
+    if (approver.autobot) {
+      return askCpaApproverSteps(input, clock, { action: "ask", unresolved: true, guardianUnavailable: true,
+        reason: "Guardian is unavailable and the model judge did not clear this request. Check it yourself." });
+    }
     // An SSH command goes to the CPA reviewer, which is told the approved host and the remote
     // command; the native Guardian route sees only the command line.
-    if (approver.autobot || !guardianScope(approver, approval, partial) || !guardianShell(approval) || gitPushRequest(approval.command)
+    if (!guardianScope(approver, approval, partial) || !guardianShell(approval) || gitPushRequest(approval.command)
       || sshFor(approval)) {
       return askCpaApproverSteps(input, clock);
     }
@@ -6056,14 +6064,19 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
       return { action: known.action, reason: known.reason };
     }
     let failure = null;
-    for (const model of candidates) {
+    for (const [index, model] of candidates.entries()) {
       if (approver.autobot && !autobotMayMeter()) return { action: "ask", unresolved: true, quotaBlocked: true, reason: "Autobot model fallback is off." };
       const beforeCall = blocked();
       if (beforeCall) return beforeCall;
       const left = deadline - now();
       if (left < 1_000) { failure ??= new Error("the review took too long"); break; }
       try {
-        const modelSignal = guardianFallback && signal ? AbortSignal.any([signal, AbortSignal.timeout(left)]) : signal ?? AbortSignal.timeout(left);
+        // A model that hangs gets its share of the window, not all of it: the review window's own
+        // signal alone let a hung codex-auto-review use the whole 45 s, so the next model was never
+        // asked and the hung one was never benched (its abort read as the window's). Its own timeout
+        // firing is a failure of that model; the window's abort (the person answered) is not.
+        const share = index < candidates.length - 1 ? Math.max(Math.floor(left * REVIEW_MODEL_SHARE), 1_000) : left;
+        const modelSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(share)]) : AbortSignal.timeout(share);
         const response = await chatCompletion(baseUrl, key,
           // Codex's policy first, then this request (Codex puts the policy in the session's developer message).
           // Room for a reasoning model to think first: at 400 a fallback reviewer (OpenCode Go's GPT-6
@@ -6663,6 +6676,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   const noAnswerText = () => `No answer from the user within ${Math.round((questionWaitMs() ?? AUTO_ANSWER_MS) / 1000)} seconds; use your best judgment and continue.`;
   const pendingSeen = new Map(); // approval_id -> when it was first seen waiting
   const autoAnswered = new Map(); // approval_id -> the verdict sent ("allow", "deny"; null for a question or plan)
+  const autoAnswerFailures = new Map(); // approval_id -> sends that failed so far
+  const AUTO_ANSWER_TRIES = 5;
   /**
    * What an agent reads as the result of a call the reviewer or "Approve for me" denied. Claude Code
    * otherwise reports "User refused permission to run tool", and the agent took it as the person's
@@ -6796,8 +6811,15 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
           }
           logger?.info?.("ao.auto_answered", { approval_id: id, actor: "timeout_policy", decision: verdict ?? approval.kind,
             kind: approval.kind, tool: String(approval.tool ?? "").slice(0, 80) });
+          autoAnswerFailures.delete(id);
         } catch (error) {
-          logger?.warn?.("ao.auto_answer_failed", { kind: approval.kind, message: publicText(error?.message || error, 200) });
+          // Not sent: the agent is still parked on it, so a later pass tries again (AO's busy writer
+          // or a timeout is usually gone by then). After AUTO_ANSWER_TRIES it stays with the person.
+          const failures = (autoAnswerFailures.get(id) ?? 0) + 1;
+          autoAnswerFailures.set(id, failures);
+          if (failures < AUTO_ANSWER_TRIES) autoAnswered.delete(id);
+          while (autoAnswerFailures.size > 500) autoAnswerFailures.delete(autoAnswerFailures.keys().next().value);
+          logger?.warn?.("ao.auto_answer_failed", { kind: approval.kind, failures, message: publicText(error?.message || error, 200) });
         }
       }
     }
@@ -7945,7 +7967,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
       if (idleStopped) return;
       const saved = await runs({ workspaceId }).catch(() => null);
       if (idleStopped) return;
-      const open = saved?.runs.some(run => run.project_id === taskId && grantAtRisk(run));
+      // A read that failed shows nothing: count it as open and look again at the next poll.
+      const open = !Array.isArray(saved?.runs) || saved.runs.some(run => run.project_id === taskId && grantAtRisk(run));
       if (!open) return apply();
       if (now() - started > TASK_IDLE_LIMIT_MS) return;
       const timer = setTimer(() => { taskIdleTimers.delete(timer); whenTaskIdle(workspaceId, taskId, apply, started); }, TASK_IDLE_POLL_MS);
@@ -8470,6 +8493,10 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     for (const deadline = now() + STEER_ANSWER_WAIT_MS; !fromQueue && asking(waiting) && now() < deadline;) {
       await new Promise(resolve => setTimer(resolve, STEER_ANSWER_POLL_MS));
       waiting = await observeCard();
+      // Unread mid-wait is no answer: the request may still be open, and steering into it wedges AO.
+      if (waiting === null) {
+        return { ok: true, steered: false, waiting: true, reason: "Couldn't read the agent's state. Your message is sent once it can be read." };
+      }
     }
     if (asking(waiting)) {
       return { ok: true, steered: false, waiting: true, reason: "The agent is waiting for an answer. Your message is sent once you answer." };
@@ -8912,6 +8939,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
 
   // A chat is working when its latest run is being driven or has a card running.
   const sessionCompactions = new Map();
+  // The longest a compaction may hold its chat without reporting completion (observeCompletion).
+  const COMPACTION_DEADLINE_MS = 30 * 60_000;
   function pendingCompactionStop(workspaceId, runId, nodeId = null) {
     const pending = [...sessionCompactions].filter(([, entry]) => entry.status === "in_progress"
       && entry.scope.workspace_id === workspaceId && entry.scope.run_id === runId
@@ -10962,12 +10991,23 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     if (sessionCompactions.get(key) !== entry) throw new Error("The chat session changed while compacting");
     entry.starting = false;
     let observations = 0;
+    const startedAt = now();
     const observeCompletion = async () => {
-      if (++observations > 120 || sessionCompactions.get(key) !== entry || entry.status !== "in_progress") return;
+      if (sessionCompactions.get(key) !== entry || entry.status !== "in_progress") return;
+      // A compaction the provider failed inside (its controller still up) reads in_progress forever,
+      // and every send, queued message, wake-up and schedule waited on it. Past the deadline the chat
+      // is released; a send then goes to the agent, which reports whatever state it is in.
+      if (now() - startedAt > COMPACTION_DEADLINE_MS) {
+        sessionCompactions.delete(key);
+        logger?.warn?.("ao.compaction_unconfirmed", { minutes: Math.round((now() - startedAt) / 60_000) });
+        return;
+      }
+      observations += 1;
       try { await compactSession({ workspaceId: id, taskId: task, status: true, compactionId: entry.id }); }
       catch { /* An uncertain read is not completion; the next observation may recover. */ }
       if (sessionCompactions.get(key) === entry && entry.status === "in_progress") {
-        entry.timer = setTimer(observeCompletion, 1000);
+        // Every second for two minutes, then every 15 s until the deadline.
+        entry.timer = setTimer(observeCompletion, observations < 120 ? 1000 : 15_000);
         entry.timer?.unref?.();
       }
     };
@@ -11668,6 +11708,8 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
    * At most once an hour; a session an active run owns is never touched.
    */
   const OLD_SESSION_SWEEP_MS = 60 * 60_000;
+  // How many runs a project's read holds (its newest; AO's read limit).
+  const PROJECT_READ_RUNS = 100;
   let oldSessionSweepAt = 0;
   async function endOldSessions(read) {
     const days = archive.days(), service = aoHarness;
@@ -11682,8 +11724,19 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
         }
       }
     }
+    // A project's read holds its newest PROJECT_READ_RUNS runs, and fewer when they pass AO's 768 KB
+    // read budget: a cut read may leave out a chat whose session is still its agent's context. Only
+    // a project whose read is under the count and has a run of every listed (not deleted) chat is
+    // swept; the others keep their idle sessions, which only take disk space.
+    const known = ({ saved, deleted }) => {
+      if ((saved.runs?.length ?? 0) >= PROJECT_READ_RUNS) return false;
+      const withRuns = new Set((saved.runs ?? []).map(run => run.project_id));
+      return (saved.task_lifecycle ?? []).every(life => deleted.has(life.task_id) || life.visibility === "deleted" || withRuns.has(life.task_id));
+    };
+    const complete = [...read.entries()].filter(([, entry]) => known(entry)).map(([id]) => id);
+    if (!complete.length) return 0;
     let ended = 0;
-    for (const session of await service.staleSessions([...read.keys()], days * 24 * 60 * 60_000)) {
+    for (const session of await service.staleSessions(complete, days * 24 * 60 * 60_000)) {
       if (kept.has(session) || sessionOwners.has(session)) continue;
       try { await service.kill(session); ended += 1; }
       catch (error) { logger?.warn?.("ao.old_session_end_failed", { message: publicText(error?.message || error, 200) }); }

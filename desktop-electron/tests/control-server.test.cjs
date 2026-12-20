@@ -991,3 +991,57 @@ test("ordinary native fetches remain cookie-less even when fetch options ask for
   assert.equal(sent.useSessionCookies, false);
   assert.equal(sent.headers.cookie, undefined);
 });
+
+test("a turn's end reaches the event observer only once the host accepted it", async () => {
+  // Bug hunt 2026-11-24 I7: the end event was reported before endTurn/endManualTurn checked the owner
+  // and pid, so a stale or duplicate end that was refused (400) still marked a running turn ended.
+  const observed = [];
+  const host = {
+    browserInteractionMode: () => "automatic",
+    beginTurn: () => ({ surfaceId: "launcher_surface_id_0123456789AB", tabId: "tab-1", reused: false, connectorBound: false }),
+    heartbeatTurn: () => {},
+    endTurn: (traceId, helperPid) => { if (helperPid !== process.pid) throw new Error("turn ownership mismatch"); return { cancelledByUser: false }; },
+  };
+  const server = await new BrowserControlServer({
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    getBrowserHost: () => host, getPreferences: () => ({}),
+    onTurnEvent: (event) => observed.push(event),
+  }).start();
+  const { endpoint, token } = server.descriptor();
+  const post = (path, body) => fetch(`${endpoint}${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    assert.equal((await post("/v1/turn/start", { traceId: "trace_end_1", helperPid: process.pid, conversationKey: "c".repeat(64) })).status, 200);
+    assert.equal((await post("/v1/turn/end", { traceId: "trace_end_1", helperPid: process.pid + 1, status: "completed" })).status, 400);
+    assert.deepEqual(observed.map((event) => event.type), ["start"], "a refused end is not an end");
+    assert.equal((await post("/v1/turn/end", { traceId: "trace_end_1", helperPid: process.pid, status: "completed" })).status, 200);
+    assert.deepEqual(observed.map((event) => event.type), ["start", "end"]);
+  } finally { await server.close(); }
+});
+
+test("old model-catalog copies are pruned at most daily, not only on a run's first write", async (t) => {
+  // Bug hunt 2026-11-24 I8: the prune ran once per app run, so a long-running app kept a ~600 KB
+  // catalog file for every rotated sign-in token until it restarted.
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const root = path.resolve(__dirname, "../../aiTemp", `ct-models-prune-${process.pid}`);
+  fs.mkdirSync(root, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-24T00:00:00Z") });
+  const server = new BrowserControlServer({ logger: { info() {}, warn() {}, error() {}, debug() {} },
+    getBrowserHost: () => null, getPreferences: () => ({}), modelsCacheDir: root });
+  const old = (name) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, "{}");
+    const at = new Date(Date.now() - 8 * 24 * 60 * 60_000);
+    fs.utimesSync(file, at, at);
+  };
+  old("first-old.json");
+  await server.writeModelsCache(path.join(root, "a.json"), "application/json", "{}");
+  assert.ok(!fs.existsSync(path.join(root, "first-old.json")), "the first write prunes");
+  old("rotated-later.json");
+  t.mock.timers.setTime(Date.now() + 25 * 60 * 60_000);
+  await server.writeModelsCache(path.join(root, "b.json"), "application/json", "{}");
+  assert.ok(!fs.existsSync(path.join(root, "rotated-later.json")), "a day later the next write prunes again");
+});

@@ -596,6 +596,7 @@ class RuntimeSupervisor {
     this.startPromise = null;
     this.stopPromise = null;
     this.restartHistory = { daemon: [], tunnel: [] };
+    this.recoveryFailures = { daemon: 0, tunnel: 0 }; // recoveries that failed in a row
     this.restartTimers = { daemon: null, tunnel: null };
     this.tunnelMonitorTimer = null;
     this.tunnelMonitorInFlight = false;
@@ -1198,6 +1199,10 @@ class RuntimeSupervisor {
 
   /** Restart only the bridge daemon, after its active turns drain. */
   async restartDaemonOnly() {
+    // Beside a start, stop or recovery it spawned a second daemon on a contested port.
+    if (this.startPromise || this.stopPromise || this.recoveryTasks.size) {
+      throw new Error("A runtime lifecycle operation is already in progress; retry the bridge restart after it finishes");
+    }
     const config = this.readConfig();
     if (!config) throw new Error("Codex bridge is not configured");
     if (this.launcherProfile === "development") throw new Error("The DEV profile has no Responses bridge");
@@ -2072,6 +2077,7 @@ class RuntimeSupervisor {
       }
       this.restartHistory.daemon = [];
       this.restartHistory.tunnel = [];
+      this.recoveryFailures = { daemon: 0, tunnel: 0 };
       this.writeState("ready");
       this.publishOperation?.({
         name: "runtime-start",
@@ -2112,20 +2118,29 @@ class RuntimeSupervisor {
     if (this.stopping) return;
     if (this.restartTimers[name]) return;
     const attempts = this.recordRestart(name);
-    if (attempts > MAX_RESTARTS_PER_WINDOW) {
+    // Crashes counted in a 60 s window miss a recovery that is slow to fail: waiting for a daemon's
+    // proxy takes ~60 s (a tunnel up to 120 s), so each attempt found the window empty and a daemon
+    // that never became healthy was respawned once a minute forever. Failed attempts in a row count too.
+    const failedInRow = this.recoveryFailures[name] ?? 0;
+    if (attempts > MAX_RESTARTS_PER_WINDOW || failedInRow >= MAX_RESTARTS_PER_WINDOW) {
       const cause = this.lastChildFailure[name];
-      const message = `${name} stopped more than ${MAX_RESTARTS_PER_WINDOW} times in 60 seconds; automatic restart is disabled`
+      const message = (failedInRow >= MAX_RESTARTS_PER_WINDOW
+        ? `${name} could not be restarted ${failedInRow} times in a row; automatic restart is disabled`
+        : `${name} stopped more than ${MAX_RESTARTS_PER_WINDOW} times in 60 seconds; automatic restart is disabled`)
         + (cause ? `; last failure: ${cause}` : "");
       this.tryWriteState("failed", message);
       this.publishOperation?.({ name: "runtime-recovery", status: "failed", message });
       return;
     }
-    const delay = Math.min(attempts * 1_000, 5_000);
+    const delay = Math.min(Math.max(attempts, failedInRow + 1) * 1_000, 5_000);
     this.restartTimers[name] = setTimeout(() => {
       this.restartTimers[name] = null;
-      const recovery = this.recover(name).catch((error) => {
+      const recovery = this.recover(name).then(() => {
+        this.recoveryFailures[name] = 0;
+      }, (error) => {
         const message = errorMessage(error);
         this.logger.error(`runtime.${name}_recovery_failed`, { message });
+        this.recoveryFailures[name] += 1;
         if (this.tryWriteState("failed", message)) this.scheduleRecovery(name);
       });
       this.recoveryTasks.add(recovery);
@@ -2335,9 +2350,15 @@ class RuntimeSupervisor {
       return;
     }
     this.expectedExits.add(child);
-    const result = await this.control(config, "shutdown");
-    if (result.status !== "ok") throw new Error("daemon did not acknowledge graceful shutdown");
-    await this.waitForChildExit("daemon", child, timeoutMs);
+    try {
+      const result = await this.control(config, "shutdown");
+      if (result.status !== "ok") throw new Error("daemon did not acknowledge graceful shutdown");
+      await this.waitForChildExit("daemon", child, timeoutMs);
+    } catch (error) {
+      // Still running, and resumed by the caller: its next exit is a crash to recover from again.
+      if (child.exitCode === null && child.signalCode === null) this.expectedExits.delete(child);
+      throw error;
+    }
     await this.waitForPortRelease(config);
     this.daemon = null;
   }
