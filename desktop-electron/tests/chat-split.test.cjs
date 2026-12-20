@@ -182,9 +182,10 @@ test("a movable split gives each other pane a Move grip and a corner where divid
 });
 
 function splitHost(initial = {}) {
-  const slots = [], effects = [], pending = [], listeners = [], rows = [], moves = [], drops = [];
+  const slots = [], effects = [], pending = [], listeners = [], rows = [], moves = [], drops = [], swaps = [];
   let cursor, tree, dirty, size = { width: 1000, height: 800 }, observe;
-  const host = { dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, ...size }) };
+  const title = { closest: selector => selector === "[data-chat-split-title]" ? title : null };
+  const host = { dataset: {}, contains: node => node === title, getBoundingClientRect: () => ({ left: 0, top: 0, ...size }) };
   const effect = (work, deps, phase) => {
     const index = cursor++, before = effects[index];
     if (!before || deps.some((value, i) => !Object.is(value, before.deps[i]))) pending.push({ phase, work: () => {
@@ -220,7 +221,23 @@ function splitHost(initial = {}) {
   };
   const emit = (type, event = {}) => { for (const item of [...listeners]) if (item.type === type && listeners.includes(item)) item.fn(event); };
   const find = label => nodes(tree).find(node => node.props?.["aria-label"] === label);
-  return { render, find, rows, moves, drops, listeners, emit,
+  return { render, find, rows, moves, drops, swaps, listeners, emit, onSwapPanes: (...args) => swaps.push(args),
+    titleEvent(label, { ctrlKey = false, altKey = false, target = title, drag = false } = {}) {
+      const pane = find(label);
+      assert.ok(pane);
+      let handled = false;
+      const event = { button: 0, pointerId: 1, clientX: 130, clientY: label === "Primary pane" ? 100 : 650, ctrlKey, altKey, target,
+        preventDefault() {}, stopPropagation() { handled = true; },
+        currentTarget: { closest: () => ({ querySelector: () => ({ textContent: "Chat" }) }) } };
+      emit("pointerdown", event);
+      pane.props.onPointerDownCapture(event);
+      pane.props.onPointerDown(event);
+      if (drag) emit("pointermove", { ...event, clientX: 540, clientY: 150 });
+      emit("pointerup", event);
+      render();
+      find(label).props.onClickCapture(event);
+      return handled;
+    },
     resize(height) { size = { ...size, height }; observe([{ contentRect: size }]); return render(); },
     start(pointerId = 1) { const grip = nodes(tree).find(node => node.props?.className === "cx-pane-grip"); assert.ok(grip);
       grip.props.onPointerDown({ button: 0, pointerId, clientX: 500, clientY: 650, preventDefault() {},
@@ -228,6 +245,47 @@ function splitHost(initial = {}) {
     unmount() { for (const item of effects.filter(Boolean).sort((a, b) => a.phase - b.phase)) { if (item.phase === 1) tree.props.ref.current = null; item.cleanup?.(); } tree.props.ref.current = null; },
   };
 }
+
+test("Ctrl+click picks up a titled split chat; a plain click on another title swaps either way", () => {
+  const ui = splitHost();
+  ui.render({ onSwapPanes: ui.onSwapPanes });
+  assert.equal(ui.titleEvent("Primary pane"), false, "plain clicks do not pick up a chat");
+  assert.equal(ui.titleEvent("Primary pane", { ctrlKey: true, altKey: true }), false, "AltGr is not Ctrl+click");
+  const link = { closest: selector => selector.startsWith("a,") ? link : null };
+  assert.equal(ui.titleEvent("Secondary pane", { ctrlKey: true, target: link }), false, "Ctrl+click on a link is not intercepted");
+  for (const [from, to] of [["Primary pane", "Secondary pane"], ["Secondary pane", "Primary pane"]]) {
+    assert.equal(ui.titleEvent(from, { ctrlKey: true }), true);
+    assert.equal(ui.render().props["data-pane-picking"], "");
+    assert.equal(ui.find(from).props["data-pane-picked"], "");
+    assert.equal(ui.titleEvent(to), true);
+    assert.equal(ui.render().props["data-pane-picking"], undefined);
+  }
+  assert.deepEqual(ui.swaps, [["main", "b"], ["b", "main"]]);
+  assert.deepEqual(ui.moves, [], "picking up a chat isn't a drag drop");
+  ui.titleEvent("Secondary pane", { ctrlKey: true, drag: true });
+  assert.equal(ui.render().props["data-pane-picking"], undefined, "a completed title drag doesn't pick the chat up again");
+  assert.deepEqual(ui.moves, [["b", { kind: "column" }]]);
+  ui.unmount();
+});
+
+test("a picked chat cancels on Escape, outside press, blur, or a chat change", () => {
+  for (const cancel of ["escape", "outside", "blur", "same title", "primary replaced", "secondary replaced", "disabled"]) {
+    const ui = splitHost();
+    ui.render({ onSwapPanes: ui.onSwapPanes, mainChatId: "a" });
+    ui.titleEvent("Primary pane", { ctrlKey: true }); ui.render();
+    if (cancel === "escape") ui.emit("keydown", { key: "Escape", preventDefault() {}, stopImmediatePropagation() {} });
+    if (cancel === "outside") ui.emit("pointerdown", { target: {} });
+    if (cancel === "blur") ui.emit("blur");
+    if (cancel === "same title") ui.titleEvent("Primary pane");
+    if (cancel === "primary replaced") ui.render({ mainChatId: "c" });
+    if (cancel === "secondary replaced") ui.render({ panes: [{ ...pane("b", 0, 1, "c"), content: "c" }] });
+    if (cancel === "disabled") ui.render({ onSwapPanes: undefined });
+    assert.equal(ui.render().props["data-pane-picking"], undefined, cancel);
+    assert.equal(ui.titleEvent("Secondary pane"), false, cancel);
+    assert.deepEqual(ui.swaps, [], cancel);
+    ui.unmount();
+  }
+});
 
 test("a restored row ratio adapts to the measured height for rendering, keys and drop targets", () => {
   const ui = splitHost();
