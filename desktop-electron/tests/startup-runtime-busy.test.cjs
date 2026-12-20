@@ -15,7 +15,8 @@ test("startup's runtime upgrade and start both wait for an idle host and retry a
   assert.match(main, /attempt >= 3 \|\| !message\.startsWith\("Another launcher operation is active"\)\) throw error/,
     "only a busy refusal is retried, at most three times");
   assert.match(main, /const upgrade = await whenRuntimeHostIdle\(logger, "upgrade", \(\) => runtimeHost\.upgradeManagedRuntime\(\)\)/);
-  assert.match(main, /const runtime = await whenRuntimeHostIdle\(logger, "start", \(\) => runtimeSupervisor\.startIfConfigured\(\)\)/);
+  assert.match(main, /const runtime = await whenRuntimeHostIdle\(logger, "start", \(\) => \(quitting\s+\? \{ status: "cancelled", reason: "quitting" \} : runtimeSupervisor\.startIfConfigured\(\)\)\)/,
+    "a quit begun while it waited starts nothing");
   assert.doesNotMatch(main, /const upgrade = await runtimeHost\.upgradeManagedRuntime\(\)/, "no unguarded upgrade call is left");
 });
 
