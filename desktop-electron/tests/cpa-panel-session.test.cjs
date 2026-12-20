@@ -543,6 +543,44 @@ function authCard(name, { codex = false, badge = null, idle = false, runtime = f
   return { card, footer, plan, badge: badgeNode, button };
 }
 
+test("Auth Files keeps refreshing a loaded credential without ever spending a reset credit", async () => {
+  const q = quotaPage({ hash: "#/auth-files", usage: { accounts: [] } });
+  const { card, button } = authCard("fixture.json", { idle: true });
+  q.page.append(card);
+  q.run();
+  await q.settle();
+  assert.equal(button.clicks, 1);
+  button.remove();
+  const actions = new FakeNode("div", "AuthFileQuota-module__quotaCardActions___Wy2PY");
+  const reset = new FakeNode("button", "AuthFileQuota-module__quotaResetCreditButton___CdV7t");
+  const refresh = new FakeNode("button", reset.className);
+  reset.title = "Use a quota reset credit";
+  refresh.title = "Refresh quota only for this credential";
+  actions.append(reset, refresh);
+  card.append(actions);
+  q.tick();
+  assert.equal(refresh.clicks, 0, "a loaded card is not immediately queried again");
+  q.clock.now += 120_001;
+  q.context.document.visibilityState = "hidden";
+  q.tick();
+  assert.equal(refresh.clicks, 0);
+  q.context.document.visibilityState = "visible";
+  refresh.disabled = true;
+  q.tick();
+  assert.equal(refresh.clicks, 0);
+  refresh.disabled = false;
+  q.tick();
+  assert.equal(refresh.clicks, 1);
+  q.clock.now += 120_001;
+  refresh.title = "僅重新整理該驗證檔案的配額";
+  q.tick();
+  assert.equal(refresh.clicks, 2);
+  refresh.remove();
+  q.clock.now += 120_001;
+  q.tick();
+  assert.equal(reset.clicks, 0, "an unrecognized action must never be an automatic fallback");
+});
+
 test("a Provider Manager card names OpenCode and shows its windows; idle cards load one per tick", async () => {
   const state = { providers: [
     { id: "opencode-go", kind: "opencode-go", enabled: true, quota: { windows: {

@@ -651,19 +651,25 @@ function quotaPageScript(marker, { refreshDelayMs = process.env.CODING_TOOLS_CPA
       const footer = card.querySelector('footer');
       if (block.parentElement !== card || block.nextElementSibling !== footer) card.insertBefore(block, footer);
     }
-    // CPA leaves Antigravity, Claude and other cards at "Click here to refresh quota" until each is
-    // pressed. Each tick presses one idle card, each card at most once per refresh period; the
-    // request hook answers from the saved answers while they are fresh.
+    // CPA gives refresh and spend-reset-credit the same CSS class. Only the known, read-only
+    // refresh title is safe to automate once the idle control has been replaced.
+    const refreshTitles = new Set(['Refresh quota only for this credential', '仅刷新该认证文件的额度',
+      '僅重新整理該驗證檔案的配額', 'Обновить квоту только для этих учётных данных',
+      'Chỉ làm mới quota cho credential này', '이 자격 증명의 할당량만 새로 고침합니다', 'Yalnızca Bu Kimlik Bilgisinin Kotasını Yenile']);
+    const idleSelector = '[class*="AuthFileQuota-module__quotaMessageAction"]';
+    const actionsSelector = '[class*="AuthFileQuota-module__quotaCardActions"]';
     const pressedAt = new Map();
     function pressIdleQuota(cards) {
+      const now = Date.now(), interval = refreshEvery();
+      let due = null;
       for (const card of cards) {
-        const button = card.querySelector('[class*="AuthFileQuota-module__quotaMessageAction"]');
-        const name = button && !button.disabled && cardFile(card);
-        if (!name || Date.now() - (pressedAt.get(name) || 0) < refreshEvery()) continue;
-        pressedAt.set(name, Date.now());
-        button.click();
-        return;
+        const name = cardFile(card), at = pressedAt.get(name) ?? -Infinity;
+        if (!name || now - at < interval || (due && due.at <= at)) continue;
+        const button = card.querySelector(idleSelector) || [...(card.querySelector(actionsSelector)?.querySelectorAll('button') || [])]
+          .find((action) => refreshTitles.has(action.title));
+        if (button && !button.disabled) due = { name, at, button };
       }
+      if (due) { pressedAt.set(due.name, now); due.button.click(); }
     }
     function creditsItem(entry) {
       const item = el('span');
@@ -711,11 +717,19 @@ function quotaPageScript(marker, { refreshDelayMs = process.env.CODING_TOOLS_CPA
     // network, saving a good answer and falling back to the saved one when the upstream refuses.
     const NativeXhr = window.XMLHttpRequest;
     const savedAnswers = () => read(SAVED) || {};
+    const v8Relay = '/v8/management/requests/api-call';
+    const v8Reads = new Set(['GET https://chatgpt.com/backend-api/wham/usage', 'GET https://api.anthropic.com/api/oauth/usage',
+      ...['daily-cloudcode-pa.googleapis.com', 'daily-cloudcode-pa.sandbox.googleapis.com', 'cloudcode-pa.googleapis.com']
+        .map((host) => 'POST https://' + host + '/v1internal:retrieveUserQuotaSummary')]);
     const answerKey = (request, body) => {
-      if (!(onQuotaPage() || onAuthFiles()) || request.method.toUpperCase() !== 'POST' || !/\\/v0\\/management\\/api-call$/.test(request.url.split('?')[0])) return null;
+      if (!(onQuotaPage() || onAuthFiles()) || request.method.toUpperCase() !== 'POST') return null;
+      const route = request.url.split('?')[0];
+      const v8 = route === v8Relay || route === location.origin + v8Relay;
+      if (!v8 && !/\\/v0\\/management\\/api-call$/.test(route)) return null;
       let call;
       try { call = JSON.parse(body); } catch { return null; }
-      if (!call?.url || /consume/i.test(call.url)) return null;
+      if (typeof call?.url !== 'string' || /consume/i.test(call.url)) return null;
+      if (v8 && (!(call.authIndex ?? call.auth_index) || !v8Reads.has(call.method + ' ' + call.url.split('?')[0]))) return null;
       return [call.authIndex ?? call.auth_index ?? '', call.method || 'GET', call.url, call.data ?? ''].join(' ');
     };
     const answerWith = (xhr, status, text) => {
@@ -815,8 +829,12 @@ function quotaPageScript(marker, { refreshDelayMs = process.env.CODING_TOOLS_CPA
     // switcher's cache. Capture phase, so this runs before the page sends its requests.
     document.addEventListener('click', (event) => {
       if (!event.isTrusted) return;
-      // A card's own "Click here to refresh quota", pressed by the user, also skips the saved answer.
-      if (event.target?.closest?.('[class*="AuthFileQuota-module__quotaMessageAction"]')) networkUntil = Date.now() + 30e3;
+      const button = event.target?.closest?.('button');
+      if (event.target?.closest?.(idleSelector) || (button?.closest(actionsSelector) && refreshTitles.has(button.title))) {
+        networkUntil = Date.now() + 30e3;
+        const card = button?.closest('article[class*="AuthFileCard-module__card"]');
+        if (card) pressedAt.set(cardFile(card), Date.now());
+      }
       if (!event.target?.closest?.('[class*="QuotaHeader-module__primaryAction"]')) return;
       toNetwork();
       loadUsage(true);
