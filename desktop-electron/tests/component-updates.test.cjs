@@ -637,3 +637,75 @@ test("main sends CPA, app plugin and Antigravity CLI GitHub fetches through the 
   assert.equal((await fetchRemoteOffMain("https://api.example.test/moved", { redirect: "manual" })).status, 301, "a caller asking for manual redirects must get the redirect back");
   assert.deepEqual(native, [["https://api.example.test/moved", "manual"]]);
 });
+
+test("stopping the updater while an update check is running stops its later checks", async () => {
+  // The check timer rescheduled itself once its check finished, whether or not the updater had been
+  // stopped (or restarted) meanwhile: a stopped updater kept checking every interval, and a restart
+  // during a check left two chains of checks running.
+  let release = null;
+  let calls = 0;
+  const updater = createComponentUpdater({
+    componentId: "cpa",
+    stage: async () => { calls += 1; if (calls === 1) await new Promise((resolve) => { release = resolve; }); return { staged: false }; },
+    swap: async () => ({}),
+    firstCheckDelayMs: 1,
+    checkIntervalMs: 5,
+    swapPollMs: 60_000,
+  });
+  updater.start();
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 2));
+  await updater.stop();
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(calls, 1, "no check may run after stop()");
+
+  // A restart during a check leaves one chain of checks, not two.
+  calls = 0;
+  release = null;
+  const restarted = createComponentUpdater({
+    componentId: "cpa",
+    stage: async () => { calls += 1; if (calls === 1) await new Promise((resolve) => { release = resolve; }); return { staged: false }; },
+    swap: async () => ({}),
+    firstCheckDelayMs: 1,
+    checkIntervalMs: 40,
+    swapPollMs: 60_000,
+  });
+  restarted.start();
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 2));
+  restarted.start();
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  await restarted.stop();
+  // One chain: the restarted first check (1 ms) and at most one 40 ms interval check after it.
+  assert.ok(calls <= 3, `expected one chain of checks, saw ${calls} checks`);
+});
+
+test("a switch is not started while an update check began during its quiet-time probe", async () => {
+  // trySwap checked `working` before awaiting the component's last activity and the busy check, not
+  // after: a check that started meanwhile (downloading and installing a release) ran alongside the
+  // switch, and its end cleared `working` while the switch still ran, so a second switch could start.
+  let releaseActivity = null;
+  let releaseStage = null;
+  let stages = 0;
+  const swaps = [];
+  const updater = createComponentUpdater({
+    componentId: "cpa",
+    stage: async () => {
+      stages += 1;
+      if (stages > 1) await new Promise((resolve) => { releaseStage = resolve; });
+      return { staged: true, current: "1", latest: "2" };
+    },
+    swap: async (id) => { swaps.push(id); return {}; },
+    lastActivityAt: () => new Promise((resolve) => { releaseActivity = () => resolve(0); }),
+    now: () => 10 * 60 * 60_000,
+  });
+  await updater.check(); // staged
+  const swapping = updater.trySwap(); // waits on the component's last activity
+  const checking = updater.check(); // a check starts meanwhile and is installing
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseActivity();
+  assert.equal(await swapping, null, "no switch while a check is installing");
+  assert.deepEqual(swaps, []);
+  releaseStage();
+  await checking;
+});
