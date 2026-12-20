@@ -115,7 +115,12 @@ The source is organized under `src/` (UI), `src-tauri/src/tools/` (shared execut
 
 ## License and attribution
 
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Upstream details and bundled license notices: [Paseo/Anneal notices](third_party/CONTROL_CENTER_NOTICES.md). This project is not an official OpenAI/Codex product.
+p90-lover's work in Coding Tools is available under two licenses. You choose one:
+
+- **[MITNC-1.0](LICENSE)** (MIT + NO CLAUDE): free, MIT-style terms, commercial use included, for everyone except Anthropic, PBC and its affiliates.
+- **[Commercial license](LICENSE-COMMERCIAL.md)**: separate paid terms agreed with the copyright holder.
+
+MITNC-1.0 is a source-available license, not an OSI-approved open-source one. Parts that came from the upstream project stay under Apache-2.0; see [NOTICE](NOTICE). Upstream details and bundled license notices: [Paseo/Anneal notices](third_party/CONTROL_CENTER_NOTICES.md). This project is not an official OpenAI/Codex product.
 
 ## Shared workflow and model-free native commands
 
