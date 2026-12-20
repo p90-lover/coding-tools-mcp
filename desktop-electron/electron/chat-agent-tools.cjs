@@ -2687,11 +2687,11 @@ function createChatAgentTools({
   const CANNOT_JUDGE = "The app could not judge this SSH command, so only you can approve it.";
 
   /**
-   * Whether ssh_exec may run this command now, when nothing reviewed it before it got here: true, or
-   * the refusal for the agent. What only the person may approve is asked of them whatever the
-   * chat's mode (a bypassing chat too); the rest runs in a bypassing chat, goes to the chat's
-   * reviewer under "Approve for me" (Codex and OpenCode may not route MCP calls through approval),
-   * and otherwise is confirmed by the person. Never answered for the person (no auto-answer).
+   * Whether ssh_exec may run this command now: true, or the refusal for the agent. Asked for every
+   * call (see sshExecCall). What only the person may approve is asked of them whatever the chat's
+   * mode (a bypassing chat too); the rest runs in a bypassing chat, goes to the chat's reviewer under
+   * "Approve for me" (any harness: its card, if one was raised, was let through unreviewed), and
+   * otherwise is confirmed by the person. Never answered for the person (no auto-answer).
    */
   async function sshExecApproval(entry, given, host, verdict, signal) {
     const place = host ? `${host.label} (${host.user}@${host.host}${host.port === 22 ? "" : ` port ${host.port}`})` : given.host_id;
@@ -2722,10 +2722,28 @@ function createChatAgentTools({
   }
 
   /**
+   * For the workflow's screenOne: whether ssh_exec asks or reviews every call of the chat whose AO
+   * session is `session`, so its card need not. False for one launched to bypass permissions
+   * (sshExecApproval lets what may be reviewed run there), whatever mode the person picked since, and
+   * for a session with no tools here.
+   */
+  function sshExecChecks({ workspaceId, session } = {}) {
+    if (typeof session !== "string" || !session) return false;
+    const owned = [...sessions.values()].filter((entry) => entry.aoSession === session && entry.workspaceId === workspaceId);
+    return owned.length > 0 && owned.every((entry) => entry.bypass === false);
+  }
+
+  /**
    * ssh_exec: the SSH rules judge this host and this exact command first (a refusal from the hard
-   * rules stands in every mode), then sshExecApproval, unless the chat's reviewer already judged this
-   * very call upstream (reviewedUpstream: Claude Code under "Approve for me", where what only the
-   * person may approve waited for them on the chat's card). Then the store runs it.
+   * rules stands in every mode), then sshExecApproval, for every call and every harness. Then the
+   * store runs it.
+   *
+   * No card upstream is trusted for it (reviewedUpstream). That flag is the chat's launch mode, and
+   * a card may never be raised for a call: the person can answer an ssh_exec card "always", or switch
+   * a running chat to never ask, and Claude Code then calls the tool unasked. Trusting the flag let a
+   * production host's commands run without the person (review 2026-12-18). The workflow lets this
+   * tool's card through instead (screenOne, when sshExecChecks says so), so a call is still asked or
+   * reviewed only once.
    */
   async function sshExecCall(entry, given, signal, inputError) {
     if (!canSshExec(entry)) return failedCall("Unknown tool: ssh_exec");
@@ -2744,10 +2762,8 @@ function createChatAgentTools({
       return failedCall(`${String(verdict.why || "Blocked by the safety rules.").replace(/\.?$/, ".")} Nothing was run.`, { code: "SSH_EXEC_BLOCKED",
         execution_status: "not_started", next_action: "This command is never run through ssh_exec. Report why; do not rephrase it to get around the rule." });
     }
-    if (!reviewedUpstream(entry)) {
-      const approved = await sshExecApproval(entry, given, host, verdict, signal);
-      if (approved !== true) return approved;
-    }
+    const approved = await sshExecApproval(entry, given, host, verdict, signal);
+    if (approved !== true) return approved;
     if (signal?.aborted) return failedCall("This chat's tool call was cancelled.", { execution_status: "not_started" });
     let result;
     try {
@@ -3593,6 +3609,7 @@ function createChatAgentTools({
      * whose AO session is `session` needs no review, or null. `tool` is the app tool's own name.
      */
     computerStepAllowed,
+    sshExecChecks,
     /**
      * Tools for one AO chat session about to be spawned, or null when the setting is off, the
      * agent's driver cannot take an HTTP server, or the workspace id is unusable. `servers` go into

@@ -549,7 +549,7 @@ function createChatPreferences(file) {
   };
 }
 
-function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runReadFreshMs = 0, cpaConnection, webBridgeConnection, webBridgeReadiness, webModelCatalog, confirm, confirmToolRequest = null, confirmRecoverable = null, resolveHarness, aoHarness, agentWindow = null, fetchImpl = fetchOffThread, findCodexExecutable = findInstalledCodexExecutable, nativeGuardianReview = null, exists = (file) => fs.existsSync(file), onRunState = null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, goalsFile = null, wakeupsFile = null, loopsFile = null, schedulesFile = null, chatQueueFile = null, chatDraftsFile = null, chatEditsFile = null, archiveFile = null, knownModelsFile = null, chatPreferencesFile = null, modelScoresFile = null, modelBenchFile = null, nativePreviewTools = null, releaseIdleAgents = false, agentToolsIdentity = () => null, computerStepAllowed = null, githubMcpServer = null, sshApprovedHosts = () => [], subagents = null, chatAttachmentsDir = null, reviewRepository = readReviewRepository, agentInstructions = null, handoffRedactionEnabled = () => false, logger = null }) {
+function createAgentOrchestratorWorkflow({ requestHeadless: sendHeadless, runReadFreshMs = 0, cpaConnection, webBridgeConnection, webBridgeReadiness, webModelCatalog, confirm, confirmToolRequest = null, confirmRecoverable = null, resolveHarness, aoHarness, agentWindow = null, fetchImpl = fetchOffThread, findCodexExecutable = findInstalledCodexExecutable, nativeGuardianReview = null, exists = (file) => fs.existsSync(file), onRunState = null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, goalsFile = null, wakeupsFile = null, loopsFile = null, schedulesFile = null, chatQueueFile = null, chatDraftsFile = null, chatEditsFile = null, archiveFile = null, knownModelsFile = null, chatPreferencesFile = null, modelScoresFile = null, modelBenchFile = null, nativePreviewTools = null, releaseIdleAgents = false, agentToolsIdentity = () => null, computerStepAllowed = null, sshExecChecks = null, githubMcpServer = null, sshApprovedHosts = () => [], subagents = null, chatAttachmentsDir = null, reviewRepository = readReviewRepository, agentInstructions = null, handoffRedactionEnabled = () => false, logger = null }) {
   const nativePreviewLeases = new Map();
   function releaseNativePreviews(workspaceId, runId, nodeId = null) {
     nativePreviewTools?.revokeNativePreviews?.({ workspaceId, runId, nodeId });
@@ -4305,6 +4305,18 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
   // shell line for this machine (agent-orchestrator-upstream.cjs), and so would safetyParts and the
   // publication checks here. The remote command is judged on its host, by sshExecRequest alone.
   const SSH_EXEC_TOOL = "mcp__coding-tools__ssh_exec";
+  /** What an ssh_exec card says when it is let through: the tool asks or reviews as it runs (screenOne). */
+  const SSH_EXEC_ON_RUN = "ssh_exec is checked as it runs: the app's SSH rules, then you or this chat's reviewer, so this card does not ask first";
+  /**
+   * Whether this chat's ssh_exec asks or reviews every call itself (chat-agent-tools.cjs
+   * sshExecChecks). A chat launched to bypass permissions does not, and keeps that after the person
+   * picks another mode: its cards are then the only check. Anything but a plain yes is a no, so the
+   * card is reviewed here.
+   */
+  function sshExecChecksItself(workspaceId, approval) {
+    if (typeof sshExecChecks !== "function" || !approval?.thread_id) return false;
+    try { return sshExecChecks({ workspaceId, session: String(approval.thread_id) }) === true; } catch { return false; }
+  }
   /**
    * The SSH verdict for an ssh_exec request (an approval of that tool, with its arguments as JSON),
    * or null for any other request.
@@ -6447,8 +6459,18 @@ ${pending.command ? `Command: ${pending.command}` : pending.path ? `Path: ${pend
     const sshHold = !ssh ? null : ssh.status === "person" ? ssh.why
       : incomplete ? "The app cannot show this SSH command whole to a reviewer, so only you can approve it." : null;
     if (ssh) logger?.info?.("ao.ssh_request", { status: sshHold ? "person" : ssh.status, rule: String(ssh.rule ?? ""), kind: ssh.kind, ...(ssh.approved?.id ? { host_id: ssh.approved.id } : {}) });
+    // The app's ssh_exec is judged where it runs (chat-agent-tools.cjs sshExecCall), on every call:
+    // the SSH rules on its whole arguments, then the person or this chat's reviewer. A card is not
+    // raised for every call (an "always" answer, a chat switched to never ask), so the tool cannot
+    // lean on one, and its card is let through here rather than asked or reviewed twice. Only when
+    // the chat's tools say they check (sshExecChecksItself): a chat launched to bypass permissions
+    // and since switched to "Approve for me" has no other check than this card. The hard rules still
+    // deny it above; "Let the model judge" still denies what only the person may approve.
+    const execOnRun = !blocked && ssh?.kind === "ssh-exec" && !(judges && ssh.status === "person") && sshExecChecksItself(workspaceId, approval);
     let native = null;
-    let advice = sshHold
+    let advice = execOnRun
+      ? { action: "allow", actor: "safety_rules", reason_code: "ssh_exec_on_run", reason: SSH_EXEC_ON_RUN }
+      : sshHold
       // "Let the model judge" leaves nothing waiting, and no model may approve this: it is denied,
       // and the agent is told that the person must approve it themselves (the reason is written
       // for the person, so it is quoted as what they are shown).

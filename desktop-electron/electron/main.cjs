@@ -5649,6 +5649,8 @@ async function start() {
       agentToolsIdentity: (workspaceId) => chatAgentTools?.identity(workspaceId) ?? null,
       // "Approve for me" runs a computer use step in an app the chat may use without the reviewer.
       computerStepAllowed: (input) => chatAgentTools?.computerStepAllowed?.(input) ?? null,
+      // ...and lets an ssh_exec card through when the chat's own tools check each call as it runs.
+      sshExecChecks: (input) => chatAgentTools?.sshExecChecks?.(input) ?? false,
       // ...and a read through the person's GitHub MCP server (Plugins > MCPs) the same way.
       githubMcpServer: (name) => userMcpServers(logger).isGithubServer(name),
       nativePreviewTools: chatAgentTools,
