@@ -1018,6 +1018,27 @@ test("exec_command always starts in the worktree", async () => {
   } finally { await tools.close(); tree.cleanup(); }
 });
 
+test("a null workdir does not send a command to another directory than the one the user approved", async () => {
+  const tree = tempTree();
+  const { tools, calls, confirmations } = fixture({ root: tree.root, terminal: () => true });
+  // Headless takes workdir over cwd whenever the key is present, null included (exec.rs:
+  // args.get("workdir").or_else(|| args.get("cwd")), then "." when it is not a string).
+  const headlessDirectory = (args) => {
+    const value = Object.hasOwn(args, "workdir") ? args.workdir : args.cwd;
+    return typeof value === "string" ? value : ".";
+  };
+  try {
+    const { url, auth } = await session(tools);
+    // A model with strict tool schemas sends null for an optional argument it does not use.
+    assert.equal((await callTool(url, auth, "exec_command", { cmd: "rmdir /s /q build", workdir: null, cwd: "src" })).isError, false);
+    assert.match(confirmations.at(-1).detail, /Directory: .*src/s, "the user was shown src");
+    assert.equal(headlessDirectory(calls.at(-1).body.arguments), "src", "and headless runs it in src");
+    assert.equal((await callTool(url, auth, "exec_command", { cmd: "dir", workdir: null, cwd: null })).isError, false);
+    assert.equal(headlessDirectory(calls.at(-1).body.arguments), ".");
+    assert.equal(calls.at(-1).body.arguments.workdir, ".", "neither given: the worktree root");
+  } finally { await tools.close(); tree.cleanup(); }
+});
+
 test("the terminal is its own group, off by default, and turning it on reaches only new sessions", async () => {
   const tree = tempTree();
   let terminal = false;
@@ -1339,6 +1360,19 @@ test("ended chats reap agent commands while ordinary credential release retains 
   });
 });
 
+test("the Terminal pane names the directory a command given by cwd started in", async () => {
+  const tree = tempTree();
+  const sandbox = fakeSandbox();
+  const { tools } = fixture({ root: tree.root, terminal: () => true, sandbox });
+  try {
+    const client = await session(tools, { approvalMode: "bypass-permissions" });
+    await callTool(client.url, client.auth, "exec_command", { cmd: "npm test", cwd: "src/deep", yield_time_ms: 0 });
+    assert.equal(sandbox.started[0].cwd, path.join(path.resolve(tree.root), "src", "deep"), "it ran in src/deep");
+    const [listing] = await tools.processes(["ao-1"], "ws1");
+    assert.equal(listing.commands[0].workdir, "src/deep", "and the pane says so");
+  } finally { await tools.close(); tree.cleanup(); }
+});
+
 test("sandbox commands are owned before yielding and survive credential renewal", async (t) => {
   for (const change of ["end", "renew", "renew then end"]) await t.test(change, async () => {
     const tree = tempTree();
@@ -1651,6 +1685,22 @@ test("open_plan updates one bound chat plan and only opens the pane on request",
     assert.equal(calls.filter(c => c.endpoint === "/api/v1/tools/call").length, 0);
     assert.equal(confirmations.length, 0);
     assert.ok(other.lease, "another chat can be open without inheriting the plan");
+  } finally { await tools.close(); }
+});
+
+test("a resumed session keeps the plan its chat shows", async () => {
+  const { tools } = fixture();
+  try {
+    const owner = await session(tools, { id: "plan-resume" });
+    const input = { goal: "Keep the plan", done_when: "The Plan pane still shows it after a resume", steps: [{ title: "Resume", status: "in_progress" }] };
+    assert.equal((await callTool(owner.url, owner.auth, "open_plan", input)).isError, false);
+    const plan = async () => (await tools.processes(["plan-resume"], "ws1"))[0]?.livePlan;
+    assert.equal((await plan())?.goal, input.goal);
+    // AO's daemon restarted: the chat is resumed with a fresh credential (renew), as bind() keeps it too.
+    const [{ url, headers }] = (await tools.renew("plan-resume")).servers;
+    assert.equal((await plan())?.goal, input.goal, "the plan survives the resume");
+    assert.equal((await post(url, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: headers.Authorization })).status, 200);
+    assert.equal((await plan())?.goal, input.goal, "and the old credential's retirement");
   } finally { await tools.close(); }
 });
 
@@ -3462,6 +3512,17 @@ test("every character in a confirmation is visible: bidi, zero-width and control
     assert.ok(confirmations[0].detail.includes("type notes\\u{202E}txt.exe\\u{200B}"));
     assert.ok(!/[‮​]/.test(confirmations[0].detail));
   } finally { await tools.close(); tree.cleanup(); }
+});
+
+test("letters and marks that draw nothing (Hangul fillers, variation selectors) are escaped too", () => {
+  // Default_Ignorable_Code_Point characters outside Cf: a Hangul filler is a letter (Lo) that draws
+  // as blank space, a variation selector or the grapheme joiner a mark (Mn) that draws nothing at
+  // all, so "cat secret\u{FE0F}.txt" read as "cat secret.txt".
+  for (const char of ["\u3164", "\uFFA0", "\u115F", "\u1160", "\uFE0F", "\uFE00", "\u034F", "\u{E0100}"]) {
+    const escape = `\\u{${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}}`;
+    assert.equal(displaySafe(`cat secret${char}.txt`), `cat secret${escape}.txt`, escape);
+  }
+  assert.equal(displaySafe("e\u0301"), "e\u0301", "a mark that draws something still sits on its letter");
 });
 
 test("a combining mark is drawn only on a character drawn as itself", () => {

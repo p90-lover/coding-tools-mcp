@@ -1075,8 +1075,10 @@ function criticalFile(target) {
 
 // Characters that would hide or disguise text in a dialog: controls (Cc), format characters such
 // as bidi overrides and zero-width spaces (Cf), line and paragraph separators (Zl, Zp), spaces
-// other than U+0020 (Zs), surrogates, private-use and unassigned code points.
-const INVISIBLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$/u;
+// other than U+0020 (Zs), surrogates, private-use and unassigned code points, and whatever else
+// Unicode says draws nothing (Default_Ignorable_Code_Point): Hangul fillers, which are letters
+// drawn as blank space, and variation selectors and the grapheme joiner, marks drawn as nothing.
+const INVISIBLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}\p{Default_Ignorable_Code_Point}]$/u;
 // Right-to-left text: every code point whose Bidi_Class is R or AL, as the ranges where those are
 // the default (DerivedBidiClass.txt): Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic, their
 // presentation forms, and the RTL scripts beyond the BMP (Kharoshthi, Old Turkic, Adlam and more).
@@ -1320,6 +1322,10 @@ function withoutConsent(args) {
 /** The call's arguments with every path scoped to the worktree; throws ScopeError on any escape. */
 async function scopeArguments(name, args, root) {
   const scoped = { ...args };
+  // A null directory is no directory: headless takes `workdir` over `cwd` whenever the key is
+  // present, null included, so `{ workdir: null, cwd: "src" }` ran in the worktree root while the
+  // dialog (and the sandbox) used src.
+  if (name === "exec_command") for (const key of ["workdir", "cwd"]) if (scoped[key] === null) delete scoped[key];
   // One path at a time, in the same order as before, so the first refusal is the one reported.
   if (Object.hasOwn(scoped, "project_root")) scoped.project_root = await scopePath(root, scoped.project_root, "project_root");
   for (const key of PATH_ARGUMENTS[name] ?? []) {
@@ -3108,7 +3114,7 @@ function createChatAgentTools({
       exitCode: Number.isInteger(value.exit_code) ? value.exit_code : null };
     if (name === "exec_command") {
       const command = Object.assign(entry.commands.get(id) ?? { id, cmd: String(args.cmd ?? "").slice(0, 2000),
-        workdir: String(args.workdir ?? "."), startedAt: now(), root: entry.root }, status, sandboxed ? { sandboxed: true } : {});
+        workdir: String(args.workdir ?? args.cwd ?? "."), startedAt: now(), root: entry.root }, status, sandboxed ? { sandboxed: true } : {});
       entry.commands.set(id, command);
       while (entry.commands.size > MAX_TRACKED_COMMANDS) {
         const oldest = [...entry.commands.values()].filter((command) => command.status !== "running").sort((left, right) => left.startedAt - right.startedAt)[0];
@@ -3698,6 +3704,8 @@ function createChatAgentTools({
         entry.commands = other.commands;
         entry.commandState = other.commandState;
         entry.root ??= other.root;
+        // The chat's Plan pane, as bind() keeps it: the new credential is the session's from now on.
+        if (other.workspaceId === entry.workspaceId && other.livePlan) entry.livePlan = other.livePlan;
         for (const origin of other.origins) entry.origins.add(origin);
         entry.supersedes.push(other.key);
       }
