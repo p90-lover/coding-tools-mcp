@@ -72,7 +72,11 @@ const EXEC_CAPTURE_BYTES = 64 * 1024;
 const EXEC_MAX_RUNNING = 4;
 // Characters that show as nothing or turn the text around them: the command the person and the
 // reviewer read would not be the one that runs, and output with them could pass for other text.
-const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufeff]/;
+// Every format character (\p{Cf}: direction marks and isolates, the Arabic letter mark, zero-width
+// spaces and joiners, the word joiner, soft hyphens, tag characters, which a model reads as text
+// nobody sees), the line and paragraph separators, the variation selectors, the combining grapheme
+// joiner and the fillers that draw as a blank (review 2026-12-18: the first list had 17 of them).
+const INVISIBLE = /[\p{Cf}\u2028\u2029\u034f\u115f\u1160\u2800\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
 const PINNED_FILE_HEADER = "# Coding Tools writes this file from its SSH hosts list. Changes made here are lost.";
 
 /** A refusal worded for the person: its message is shown on the hosts page as it is. */
@@ -475,6 +479,8 @@ function execCommandProblem(command) {
   if (/[\r\n]/.test(command)) return "The command must be one line. Join the steps with && or ;, or run them one at a time.";
   if (/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(command)) return "The command cannot contain control characters.";
   if (INVISIBLE.test(command)) return "The command cannot contain invisible or direction-changing characters.";
+  // Half of a surrogate pair is no character: what ssh is handed for it is not what anyone read.
+  if (/\p{Cs}/u.test(command)) return "The command holds a broken character (half of a pair). Type it again.";
   return null;
 }
 
@@ -539,7 +545,7 @@ function untrustedText(value, limit) {
     .replace(/\x1b[ -/]*[0-~]?/g, "")
     .replace(/\r/g, "\n")
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
-    .replace(new RegExp(INVISIBLE.source, "g"), "");
+    .replace(new RegExp(INVISIBLE.source, "gu"), "");
   const cut = text.length > limit;
   if (cut) text = text.slice(0, limit).replace(/[\ud800-\udbff]$/, "");
   return { text, cut };
@@ -1406,7 +1412,12 @@ function createSshConnections({
         if (result?.failed || typeof result?.code !== "number") refuse("OpenSSH could not be started on this computer, so nothing ran.", "not_started");
         const stdout = untrustedText(result.stdout, EXEC_STDOUT_CHARS);
         const stderr = untrustedText(result.stderr, EXEC_STDERR_CHARS);
-        const outcome = result.code === 0 ? "completed" : result.code === 255 ? "ssh_failed" : "failed";
+        // ssh writes nothing to stdout itself: output there came from the remote command, which ran,
+        // so its 255 is its own exit. Only a 255 with no output is read as ssh's own failure; the host
+        // could otherwise print ssh's error lines, exit 255, and be reported as never having run it
+        // (review 2026-12-18).
+        const ranRemotely = String(result.stdout ?? "") !== "";
+        const outcome = result.code === 0 ? "completed" : result.code === 255 && !ranRemotely ? "ssh_failed" : "failed";
         log(outcome === "completed" ? "info" : "warn", "ssh.exec_finished", { hostId, outcome, exitCode: result.code, durationMs,
           stdoutChars: stdout.text.length, stderrChars: stderr.text.length });
         return {

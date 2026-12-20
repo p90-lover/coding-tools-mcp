@@ -4,7 +4,7 @@ version = "0.6.0-rc.1"
 description = "Authenticated loopback control service for the Electron-first Coding Tools desktop"
 authors = ["Coding Tools MCP Contributors"]
 edition = "2021"
-license = "Apache-2.0"
+license-file = "../../LICENSE"
 publish = false
 
 [lib]

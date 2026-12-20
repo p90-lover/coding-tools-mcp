@@ -21,3 +21,11 @@ The upstream and transitive license files remain in the vendored source tree.
 - License file: `native-helpers/LICENSE-Codex`
 - Used in: `desktop-electron/electron/codex-guardian-policy.cjs` (the text unmodified), the rules
   "Approve for me" reviews agent requests by.
+
+## Coding Tools MCP (upstream of this project)
+
+- Repositories: mybolide/coding-tools-mcp, a fork of xyTom/coding-tools-mcp
+- License: Apache-2.0
+- License file: `third_party/LICENSES/coding-tools-mcp-Apache-2.0.txt`
+- Copyright 2026 Coding Tools MCP Contributors
+- Used in: the parts of Coding Tools that came from the upstream desktop client, changed since

@@ -825,10 +825,25 @@ const resolvedQuotes = (remote) => remote.replace(/\\(["'\\$\x60])/g, "$1").repl
  * PowerShell turns '' into '. The host's own POSIX shell then drops a backslash before any character
  * outside single quotes: 'r\m -rf /*' is rm there (review 2026-11-27). Each reading is judged; the
  * strictest verdict stands.
+ *
+ * A Windows host's login shell reads it otherwise (review 2026-12-18), and the hosts list does not
+ * say which system a host runs:
+ * - cmd.exe takes no single quotes and no backslash escapes, ^ escapes the next character, and ; is
+ *   no separator: `echo 'x & shutdown /s'` runs shutdown there. A single-quoted part that holds what
+ *   cmd.exe acts on (& | < > ^) is read with its quotes off; one that holds none stays quoted, as it
+ *   then changes no word or separator there. It also skips @ , ; and = before a command's name.
+ * - PowerShell takes the typographic quotes as quotes (\u2019 ends a '-string, \u201d a "-string) and the en
+ *   and em dashes as a parameter's hyphen (\u2013Recurse), and a backslash is a plain character to it:
+ *   `echo 'a\u2019; Stop-Computer; \u2018b'` stops the host.
+ * Backslashes become slashes in both, so \" ends a string as it does there; a path still reads as one.
  */
 function remoteReadings(remote) {
   const posix = remote.replace(/'[^']*'|\\([\s\S])/g, (whole, escaped) => escaped ?? whole);
-  return [...new Set([remote, resolvedQuotes(remote), remote.replace(/''/g, "'").replace(/""/g, "\""), posix])];
+  const cmd = remote.replace(/\\/g, "/").replace(/'([^']*)'/g, (whole, inner) => (/[&|<>^]/.test(inner) ? inner : whole))
+    .replace(/\^([\s\S])/g, "$1").replace(/;/g, " ").replace(/(^|[&|(])[\s@,=]+/g, "$1 ").trimStart();
+  const powershell = remote.replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e]/g, "\"")
+    .replace(/[\u2013\u2014\u2015]/g, "-").replace(/\\/g, "/");
+  return [...new Set([remote, resolvedQuotes(remote), remote.replace(/''/g, "'").replace(/""/g, "\""), posix, cmd, powershell])];
 }
 
 // --- one ssh-family segment --------------------------------------------------------------------
