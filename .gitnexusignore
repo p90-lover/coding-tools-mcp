@@ -1,0 +1,7 @@
+# Per-machine package caches and sibling checkouts are not project source.
+/.tools/
+/.claude/worktrees/
+/.mcp-probe-kit/bun-cache/
+/.mcp-probe-kit/npm-cache/
+/.mcp-probe-kit/node-compile-cache/
+/.mcp-probe-kit/mcp-probe-kit/runtimes/
