@@ -373,6 +373,8 @@ fn call_tool_snapshot(
             *pending_read = Some(page);
             value
         }),
+        "path_info" => file::path_info(ws, &effective_args),
+        "file_sha256" => file::file_sha256(ws, &effective_args),
         "list_dir" => file::list_dir(ws, &effective_args),
         "list_files" => file::list_files(ws, &effective_args),
         "search_text" | "grep_text" | "grep" => file::search_text(ws, &effective_args),
@@ -523,8 +525,8 @@ fn apply_default_cwd(ctx: &ToolContext, name: &str, args: &Value) -> Value {
             let path = effective.get("path").and_then(Value::as_str).unwrap_or(".");
             effective["path"] = Value::String(prefix_relative_path(&base, path));
         }
-        "read_file" | "search_text" | "grep_text" | "grep" | "git_blame" | "view_image"
-        | "image_info" | "ocr_image" => {
+        "read_file" | "path_info" | "file_sha256" | "search_text" | "grep_text" | "grep"
+        | "git_blame" | "view_image" | "image_info" | "ocr_image" => {
             if let Some(path) = effective.get("path").and_then(Value::as_str) {
                 effective["path"] = Value::String(prefix_relative_path(&base, path));
             }
