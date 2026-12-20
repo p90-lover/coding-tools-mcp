@@ -77,6 +77,7 @@ const BUNDLE_FILE = path.join(__dirname, "..", "vendor", "bundled", "cpa-plugins
 const COMMIT = /^[0-9a-f]{7,40}$/u;
 const newerCommits = (count) => `${count} newer commit${count === 1 ? "" : "s"}`;
 const AUTO_EVERY_MS = 6 * 60 * 60_000;
+const TOKEN_RETRY_MS = 60_000;
 
 /** A plugin DLL's id and version, from its file name (`<id>-v<version>.dll` or `<id>.dll`). */
 function parsePluginFile(name) {
@@ -178,9 +179,16 @@ function createAppPlugins({
     || (item.id === "codex-cli" && item.supported === true)
     || (item.kind === "cpa-plugin" && Boolean(PLUGIN_SOURCES[item.id.slice("cpa-plugin:".length)]) && !PLUGIN_SOURCES[item.id.slice("cpa-plugin:".length)].rebuilt);
 
-  // One lookup however many checks ask at once: the list checks every item together.
+  // One lookup however many checks ask at once: the list checks every item together. A lookup that
+  // found no token is tried again a minute later: kept for good, the `gh auth login` that a private
+  // plugin's error asks for changed nothing until the app restarted.
+  let tokenMissingAt = null;
   function githubToken() {
-    token ??= Promise.resolve(env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || ghToken(spawnImpl));
+    if (tokenMissingAt !== null && now() - tokenMissingAt >= TOKEN_RETRY_MS) { token = undefined; tokenMissingAt = null; }
+    token ??= Promise.resolve(env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || ghToken(spawnImpl)).then((value) => {
+      if (!value) tokenMissingAt = now();
+      return value;
+    });
     return token;
   }
 
@@ -605,17 +613,30 @@ function createAppPlugins({
       if (!response.ok || !response.body) throw new Error(`Download failed (HTTP ${response.status})`);
       const hash = crypto.createHash("sha256");
       const out = fs.createWriteStream(target, { mode: 0o600 });
+      // The hash is of the bytes received, so a failed write (a full disk, a locked file) is the only
+      // sign the file is not that download. Unheard, it was an uncaught exception and the partial
+      // file was installed as checked.
+      let writeError = null;
+      out.on("error", (error) => { writeError ??= error; });
       let size = 0;
       try {
         for await (const chunk of response.body) {
+          if (writeError) throw writeError;
           size += chunk.length;
           if (size > MAX_PLUGIN_BYTES) throw new Error("The download is larger than a plugin can be");
           hash.update(chunk);
-          if (!out.write(chunk)) await new Promise((resolve) => out.once("drain", resolve));
+          if (!out.write(chunk)) {
+            await new Promise((resolve) => {
+              const done = () => { out.off("drain", done); out.off("error", done); resolve(); };
+              out.on("drain", done);
+              out.on("error", done);
+            });
+          }
         }
       } finally {
         await new Promise((resolve) => out.end(resolve));
       }
+      if (writeError) throw new Error(`The download could not be saved: ${writeError.message}`);
       if (hash.digest("hex") !== asset.sha256) throw new Error("The download doesn't match GitHub's SHA-256 for it");
       return;
     }
