@@ -1,0 +1,35 @@
+Coding Tools
+Copyright (c) 2026 p90-lover
+
+p90-lover's work in this repository is available under either of these, at your choice:
+
+- MIT + NO CLAUDE License (SPDX: LicenseRef-MITNC-1.0), see LICENSE
+- a commercial license, see LICENSE-COMMERCIAL.md
+
+Coding Tools releases up to and including v0.8.179 were published under Apache-2.0. Copies of those
+releases keep that license.
+
+Those two licenses cover only p90-lover's own work. The parts below belong to others and stay under
+their own licenses.
+
+1. Upstream Coding Tools MCP (Apache License 2.0)
+
+   Coding Tools is derived from https://github.com/mybolide/coding-tools-mcp, itself a fork of
+   https://github.com/xyTom/coding-tools-mcp. Files that came from them, mainly in src-tauri/, src/,
+   docs/, static/, tests/ and the repository root, stay under the Apache License 2.0:
+   third_party/LICENSES/coding-tools-mcp-Apache-2.0.txt. Many of them have been changed since;
+   the Git history shows each change. The upstream notice reads:
+
+       Coding Tools MCP
+       Copyright 2026 Coding Tools MCP Contributors
+
+       This product includes software and documentation developed for the
+       Coding Tools MCP project.
+
+       Source: https://github.com/xyTom/coding-tools-mcp
+
+2. Bundled and vendored components
+
+   See third_party/THIRD_PARTY_NOTICES.md, third_party/CONTROL_CENTER_NOTICES.md and
+   native-helpers/NOTICE.md, and the license files kept beside the source in app-handler/,
+   desktop-electron/, runtime-web/ and vendor/.

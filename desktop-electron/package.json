@@ -4,6 +4,7 @@
   "private": true,
   "description": "Coding Tools desktop with the pinned full Codex ChatGPT Web harness",
   "author": "Coding Tools MCP Contributors",
+  "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
   "main": "electron/main-with-provider.cjs",
   "scripts": {

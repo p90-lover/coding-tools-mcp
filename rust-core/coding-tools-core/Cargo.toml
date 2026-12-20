@@ -4,7 +4,7 @@ version = "0.6.0-rc.1"
 description = "Reusable Coding Tools state and tool-contract facade during Electron migration"
 authors = ["Coding Tools MCP Contributors"]
 edition = "2021"
-license = "Apache-2.0"
+license-file = "../../LICENSE"
 publish = false
 
 [lib]

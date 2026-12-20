@@ -15,7 +15,7 @@
     "check:version": "node scripts/check-version-alignment.mjs",
     "tauri": "tauri"
   },
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@lucide/svelte": "^1.67.0",
     "@tauri-apps/api": "^2",

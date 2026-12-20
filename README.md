@@ -115,7 +115,12 @@ npm run desktop
 
 ## 授權與來源
 
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)。上游資訊及隨安裝程式提供的授權條款：[Paseo／Anneal 聲明](third_party/CONTROL_CENTER_NOTICES.md)。本專案並非 OpenAI／Codex 官方產品。
+p90-lover 在 Coding Tools 中的作品提供兩種授權，可任選其一：
+
+- **[MITNC-1.0](LICENSE)**（MIT + NO CLAUDE）：免費，採 MIT 式條款，可作商業用途，適用於 Anthropic, PBC 及其關聯企業以外的所有人。
+- **[商業授權](LICENSE-COMMERCIAL.md)**：與著作權人另行議定的付費條款。
+
+MITNC-1.0 屬於「原始碼可得」授權，並非 OSI 認可的開源授權。源自上游專案的部分仍採 Apache-2.0，詳見 [NOTICE](NOTICE)。上游資訊及隨安裝程式提供的授權條款：[Paseo／Anneal 聲明](third_party/CONTROL_CENTER_NOTICES.md)。本專案並非 OpenAI／Codex 官方產品。
 
 ## 共用流程與免模型原生命令
 
