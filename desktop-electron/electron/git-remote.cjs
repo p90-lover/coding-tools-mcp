@@ -108,8 +108,13 @@ async function readGitInfo(folder, options) {
   // repository read as "not git". Only git saying so means "none"; any other failure is unknown (null).
   const result = await gitResult(local, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD"],
     { timeoutMs: GIT_INFO_TIMEOUT_MS, ...options });
-  if (!result.ok) return /not a git repository/i.test(result.stderr) ? { kind: "none", root: null, mainRepo: null, branch: null } : null;
-  const [root, gitDir, commonDir, head] = result.stdout.split(/\r?\n/).map((line) => line.trim());
+  // A fresh `git init` has no commit: HEAD is unborn, so the trailing --abbrev-ref HEAD fails
+  // (exit 128, "ambiguous argument 'HEAD'") after the folder facts were printed. It is a repository.
+  const unborn = !result.ok && /ambiguous argument 'HEAD'|unknown revision/i.test(result.stderr);
+  if (!result.ok && !unborn) return /not a git repository/i.test(result.stderr) ? { kind: "none", root: null, mainRepo: null, branch: null } : null;
+  const lines = result.stdout.split(/\r?\n/).map((line) => line.trim());
+  const [root, gitDir, commonDir] = lines;
+  const head = unborn ? null : lines[3];
   if (!root || !gitDir || !commonDir) return null;
   const branch = head && head !== "HEAD" && /^[\w./-]{1,200}$/.test(head) ? head : null;
   const toNative = (value) => path.resolve(value);
@@ -212,7 +217,9 @@ function gitPushRequest(command) {
     const dangerous = rest.some(value => /^(?:\+|--(?:force(?:-with-lease|-if-includes)?|delete|mirror|all|tags|no-verify)(?:=|$)|-[^-]*[fd])/.test(value));
     const args = rest.filter(value => !["-u", "--set-upstream", "--dry-run", "-n"].includes(value));
     const [remote, ...refs] = args;
-    const destinations = refs.map(ref => (ref.includes(":") ? ref.slice(ref.indexOf(":") + 1) : ref).replace(/^refs\/heads\//, ""));
+    // Git matches a short destination against the remote's refs through refs/%s too, so
+    // "feature:heads/main" updates refs/heads/main: that destination is the branch "main".
+    const destinations = refs.map(ref => (ref.includes(":") ? ref.slice(ref.indexOf(":") + 1) : ref).replace(/^(?:refs\/)?heads\//, ""));
     const protectedBranch = destinations.some(ref => /^(?:main|master|HEAD)$/.test(ref) || ref.startsWith("refs/") || !ref);
     if (dangerous || protectedBranch || refs.some(ref => ref.startsWith(":"))) { requests.push({ status: "blocked", reason: "Destructive, broad or protected-branch publication requires a person" }); continue; }
     const validRef = ref => /^(?:HEAD|[\w./-]+)(?::(?:refs\/heads\/)?[\w./-]+)?$/.test(ref) && !ref.includes("..") && !ref.includes("@{");
