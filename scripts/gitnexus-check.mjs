@@ -102,18 +102,34 @@ export function validateResult(command, result, files) {
 }
 
 export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
-  const deadline = Date.now() + 600_000;
+  const deadline = Date.now() + 3_600_000;
   for (;;) {
     try {
       return await acquireFileLock(lock);
     } catch (error) {
       if (!(error instanceof FileLockBusyError)) throw error;
-      if (Date.now() >= deadline) throw new Error('Graph writer still busy after 10 minutes. No analysis started; check the current job before retrying.');
+      if (Date.now() >= deadline) throw new Error(`Graph lock ${path.basename(lock)} still busy after 60 minutes. No analysis started; check the current job before retrying.`);
     }
     // Every contested native attempt starts PowerShell on Windows. Poll cheaply for release;
     // only GitNexus may validate process identity and reclaim an abandoned lock.
-    console.error('Waiting for the shared graph writer; no new analysis started.');
+    console.error(`Waiting for ${path.basename(lock)}; no new analysis started.`);
     for (let i = 0; i < 15 && existsSync(lock); i++) await wait(2000);
+  }
+}
+
+// Only one contender per checkout may enter the machine-wide writer queue.
+export async function withGraphWriter(state, storage, locks, needsRefresh, rebuild, wait) {
+  const releaseCheckout = await acquireGraphWriter(`${storage}.refresh.lock`, locks, wait);
+  try {
+    if (!needsRefresh()) return;
+    const releaseWriter = await acquireGraphWriter(path.join(state, 'writer.lock'), locks, wait);
+    try {
+      await rebuild();
+    } finally {
+      await releaseWriter();
+    }
+  } finally {
+    await releaseCheckout();
   }
 }
 
@@ -188,8 +204,7 @@ export async function runGraphCheck(argv) {
   }
   const refresh = async (reason, force) => {
     console.error(`Graph refresh: ${reason ?? 'requested'}.`);
-    const unlock = await acquireGraphWriter(path.join(state, 'writer.lock'), locks);
-    try {
+    await withGraphWriter(state, storage, locks, () => force || inspectIndex(paths, before), async () => {
       const current = snapshot(repo);
       if (current.head !== before.head || current.files.join('\0') !== before.files.join('\0')) {
         throw new Error('Checkout changed while waiting for the writer. No rebuild started; re-run on the final diff.');
@@ -205,9 +220,7 @@ export async function runGraphCheck(argv) {
         const unresolved = inspectIndex(paths, before);
         if (unresolved) throw new Error(`Index incomplete after refresh: ${unresolved}`);
       }
-    } finally {
-      await unlock();
-    }
+    });
   };
   const reason = inspectIndex(paths, before);
   if (reason || values.refresh) await refresh(reason, values.refresh);

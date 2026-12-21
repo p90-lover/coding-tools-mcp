@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
+import { acquireGraphWriter, withGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
 
 function fixture(t) {
   const parent = path.resolve(import.meta.dirname, '../aiTemp');
@@ -154,6 +154,33 @@ test('waits without hammering the native lock and still requires a verified acqu
   assert.equal(unlock, release);
   locks.acquireFileLock = async () => { throw new Error('permission denied'); };
   await assert.rejects(acquireGraphWriter(lock, locks), /permission denied/);
+});
+
+test('concurrent checks share a checkout refresh, serialize writers and release both locks on errors', async t => {
+  const { root, storage } = fixture(t);
+  const held = new Set(), fresh = new Set();
+  const writer = path.join(root, 'writer.lock');
+  let entries = 0, active = 0;
+  class Busy extends Error {}
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    if (held.has(file)) throw new Busy();
+    held.add(file);
+    writeFileSync(file, 'held');
+    if (file === writer) entries++;
+    return () => { held.delete(file); rmSync(file); };
+  } };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const check = index => withGraphWriter(root, index, locks, () => !fresh.has(index), async () => {
+    assert.equal(++active, 1);
+    await tick();
+    fresh.add(index);
+    active--;
+  }, tick);
+  await Promise.all([check(storage), check(storage), check(storage + '-other')]);
+  assert.equal(entries, 2);
+  assert.equal(fresh.size, 2);
+  await assert.rejects(withGraphWriter(root, storage, locks, () => true, async () => { throw new Error('failed rebuild'); }, tick), /failed rebuild/);
+  assert.equal(held.size, 0);
 });
 
 test('the direct CLI bounds parser startup, prefetch and idle time without shrinking file coverage', () => {
