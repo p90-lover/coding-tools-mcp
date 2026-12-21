@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -104,25 +104,70 @@ export function validateResult(command, result, files) {
 export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
   const deadline = Date.now() + 3_600_000;
   for (;;) {
-    try {
-      return await acquireFileLock(lock);
-    } catch (error) {
-      if (!(error instanceof FileLockBusyError)) throw error;
-      if (Date.now() >= deadline) throw new Error(`Graph lock ${path.basename(lock)} still busy after 60 minutes. No analysis started; check the current job before retrying.`);
+    const candidates = typeof lock === 'function' ? lock() : [lock];
+    for (const file of candidates) {
+      try {
+        return await acquireFileLock(file);
+      } catch (error) {
+        if (!(error instanceof FileLockBusyError)) throw error;
+      }
     }
+    const names = candidates.map(file => path.basename(file)).join(' or ');
+    if (Date.now() >= deadline) throw new Error(`Graph lock ${names} still busy after 60 minutes. No analysis started; check the current job before retrying.`);
     // Every contested native attempt starts PowerShell on Windows. Poll cheaply for release;
     // only GitNexus may validate process identity and reclaim an abandoned lock.
-    console.error(`Waiting for ${path.basename(lock)}; no new analysis started.`);
-    for (let i = 0; i < 15 && existsSync(lock); i++) await wait(2000);
+    console.error(`Waiting for ${names}; no new analysis started.`);
+    for (let i = 0; i < 15 && candidates.every(file => existsSync(file)); i++) await wait(2000);
   }
 }
 
-// Only one contender per checkout may enter the machine-wide writer queue.
-export async function withGraphWriter(state, storage, locks, needsRefresh, rebuild, wait) {
+// A one-file diff can still trigger a full rebuild. Bound the materialized input (including
+// untracked files), not the diff. GitNexus 1.6.12 walks with dot:false. Never follow junctions.
+function smallRefresh(state, storage, repo) {
+  const disk = statfsSync(state);
+  if (disk.bavail * disk.bsize < 6144 * MiB) return false;
+  if (statSync(path.join(storage, 'lbug'), { throwIfNoEntry: false })?.size > 96 * MiB) return false;
+  const dirs = [repo];
+  let remaining = 128, bytes = 0;
+  while (dirs.length) {
+    const dir = opendirSync(dirs.pop());
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        if (--remaining < 0) return false;
+        if (entry.name.startsWith('.')) continue;
+        const file = path.join(dir.path, entry.name);
+        if (entry.isDirectory()) dirs.push(file);
+        else if (!entry.isFile() || (bytes += statSync(file).size) > 2 * MiB) return false;
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+  return true;
+}
+
+// One contender per index, one unrestricted writer and one small checkout. The pinned
+// repo-manager protects shared registry transactions separately from the analyze locks.
+export async function withGraphWriter(state, storage, locks, needsRefresh, rebuild, options = {}) {
+  const { wait, repo } = typeof options === 'function' ? { wait: options } : options;
   const releaseCheckout = await acquireGraphWriter(`${storage}.refresh.lock`, locks, wait);
   try {
     if (!needsRefresh()) return;
-    const releaseWriter = await acquireGraphWriter(path.join(state, 'writer.lock'), locks, wait);
+    const writer = path.join(state, 'writer.lock');
+    let eligible = Boolean(repo);
+    const candidates = () => {
+      // Only rescan a small checkout after a wait. An unreadable or changing tree uses
+      // the ordinary writer; errors acquiring either lock still propagate.
+      if (eligible) {
+        try { eligible = smallRefresh(state, storage, repo); }
+        catch (error) {
+          if (!['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EBUSY'].includes(error.code)) throw error;
+          eligible = false;
+        }
+      }
+      return eligible ? [path.join(state, 'small-writer.lock'), writer] : [writer];
+    };
+    const releaseWriter = await acquireGraphWriter(candidates, locks, wait);
     try {
       await rebuild();
     } finally {
@@ -220,12 +265,12 @@ export async function runGraphCheck(argv) {
         const unresolved = inspectIndex(paths, before);
         if (unresolved) throw new Error(`Index incomplete after refresh: ${unresolved}`);
       }
-    });
+    }, { repo });
   };
   const reason = inspectIndex(paths, before);
   if (reason || values.refresh) await refresh(reason, values.refresh);
   const query = () => command === 'impact'
-    ? run([command, target, '--direction', 'upstream', '--repo', repo])
+    ? run([command, target, '--direction', 'upstream', '--repo', repo, '--limit', '1000'])
     : spawnSync(process.execPath, ['--max-old-space-size=1536', path.join(import.meta.dirname, 'gitnexus-check-changes.mjs'), cli], opts);
   let result = query();
   if (command === 'detect-changes' && result.status === 2 && !values.refresh &&
