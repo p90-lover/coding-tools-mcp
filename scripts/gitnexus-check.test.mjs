@@ -184,7 +184,7 @@ test('concurrent checks share a checkout refresh, serialize writers and release 
   assert.equal(held.size, 0);
 });
 
-test('independent small refreshes can overlap, but only one large refresh can run and a checkout never races itself', async t => {
+test('without spare memory small refreshes can overlap, but only one large refresh can run and a checkout never races itself', async t => {
   const { root, storage, repo } = fixture(t);
   const large = path.join(root, 'large');
   mkdirSync(large);
@@ -211,7 +211,7 @@ test('independent small refreshes can overlap, but only one large refresh can ru
     fresh.add(name);
     running.delete(name);
     if (checkout === large) heavy--;
-  }, { repo: checkout, wait: tick });
+  }, { repo: checkout, wait: tick, free: () => 0 });
   await Promise.all([check('a', large), check('b', large), check('c', repo), check('c', repo)]);
   assert.equal(peak, 2);
   assert.equal(builds, 3);
@@ -220,6 +220,41 @@ test('independent small refreshes can overlap, but only one large refresh can ru
   await Promise.all([check('d', repo), check('e', repo), check('f', repo)]);
   assert.equal(peak, 2);
   assert.equal(held.size, 0);
+});
+
+test('large refreshes of different checkouts overlap as far as free memory allows, and never on one index', async t => {
+  const { root, storage } = fixture(t);
+  const GiB = 1024 ** 3;
+  class Busy extends Error {}
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const peakWith = async (free, names) => {
+    const held = new Set(), running = new Set(), fresh = new Set();
+    let peak = 0, builds = 0;
+    const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+      if (held.has(file)) throw new Busy();
+      held.add(file);
+      writeFileSync(file, 'held');
+      return () => { held.delete(file); rmSync(file); };
+    } };
+    await Promise.all(names.map(name => withGraphWriter(root, storage + name, locks, () => !fresh.has(name), async () => {
+      assert.ok(!running.has(name), 'one index, one writer');
+      builds++;
+      running.add(name);
+      peak = Math.max(peak, running.size);
+      for (let i = 0; i < 40; i++) await tick();
+      fresh.add(name);
+      running.delete(name);
+    }, { free: () => free, wait: tick })));
+    assert.equal(held.size, 0, 'every slot is given back');
+    assert.equal(builds, new Set(names).size, 'a checkout someone else just refreshed is not refreshed again');
+    return peak;
+  };
+  const names = ['a', 'b', 'c', 'd', 'e', 'a', 'b'];
+  assert.equal(await peakWith(0, names), 1, 'the memory could not be read, or there is none to spare');
+  assert.equal(await peakWith(7 * GiB, names), 1);
+  assert.equal(await peakWith(8 * GiB, names), 2);
+  assert.equal(await peakWith(12 * GiB, names), 3);
+  assert.equal(await peakWith(200 * GiB, names), 3, 'one shared disk: never more than three');
 });
 
 test('a small refresh cannot ignore a lock error or use its old size after queueing', async t => {
@@ -238,7 +273,7 @@ test('a small refresh cannot ignore a lock error or use its old size after queue
   const run = () => withGraphWriter(root, storage, locks, () => true, async () => {
     assert.deepEqual(held, new Set([checkout, writer]));
     throw new Error('rebuild failed');
-  }, { repo, wait: async () => {
+  }, { repo, free: () => 0, wait: async () => {
     writeFileSync(path.join(repo, 'extra.ts'), Buffer.alloc(2 * 1024 * 1024 + 1));
     rmSync(small);
     busy = false;

@@ -3,12 +3,16 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
+import { freemem } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VERSION = '1.6.12';
 const MiB = 1024 * 1024;
+const EXTRA_WRITERS = 2;
+// What one analysis may claim (its heap, its parse worker's and the database's buffer pool), rounded up.
+const ANALYSIS_BYTES = 4096 * MiB;
 const source = /\.(?:[cm]?[jt]sx?|go|py|rs|svelte|vue|java|cs|c|cpp|h|rb|php)$/i;
 const same = (a, b) => typeof a === 'string' && path.relative(a, b) === '';
 
@@ -104,7 +108,7 @@ export function validateResult(command, result, files) {
 export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
   const deadline = Date.now() + 3_600_000;
   for (;;) {
-    const candidates = typeof lock === 'function' ? lock() : [lock];
+    const candidates = typeof lock === 'function' ? await lock() : [lock];
     for (const file of candidates) {
       try {
         return await acquireFileLock(file);
@@ -146,10 +150,29 @@ function smallRefresh(state, storage, repo) {
   return true;
 }
 
-// One contender per index, one unrestricted writer and one small checkout. The pinned
-// repo-manager protects shared registry transactions separately from the analyze locks.
+// Windows fails allocations at the commit limit, often with physical memory still free.
+function freeCommit() {
+  if (process.platform !== 'win32') return freemem();
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+  return result.status === 0 ? Number(result.stdout.trim()) * 1024 || 0 : 0;
+}
+
+// The first writer always runs. Each further one needs room for itself, for every writer before it
+// (one that just started has not claimed its memory yet) and as much again for everything else.
+function extraWriters(state, free) {
+  const disk = statfsSync(state);
+  if (disk.bavail * disk.bsize < 6144 * MiB) return [];
+  const count = Math.min(EXTRA_WRITERS, Math.floor(free() / ANALYSIS_BYTES) - 1);
+  return Array.from({ length: Math.max(0, count) }, (_, index) => path.join(state, `writer-${index + 2}.lock`));
+}
+
+// One contender per index. Different indexes share only the registry, which the pinned repo-manager
+// locks itself, so the writer locks bound memory and disk, not correctness: one writer always, up to
+// two more while this PC has room, and one small checkout. Copies of this script from before the
+// extra writers use writer.lock alone and keep to it.
 export async function withGraphWriter(state, storage, locks, needsRefresh, rebuild, options = {}) {
-  const { wait, repo } = typeof options === 'function' ? { wait: options } : options;
+  const { wait, repo, free = freeCommit } = typeof options === 'function' ? { wait: options, free: () => 0 } : options;
   const releaseCheckout = await acquireGraphWriter(`${storage}.refresh.lock`, locks, wait);
   try {
     if (!needsRefresh()) return;
@@ -165,7 +188,9 @@ export async function withGraphWriter(state, storage, locks, needsRefresh, rebui
           eligible = false;
         }
       }
-      return eligible ? [path.join(state, 'small-writer.lock'), writer] : [writer];
+      // Ask for the memory only when the first writer is taken.
+      const extra = existsSync(writer) ? extraWriters(state, free) : [];
+      return [...(eligible ? [path.join(state, 'small-writer.lock')] : []), writer, ...extra];
     };
     const releaseWriter = await acquireGraphWriter(candidates, locks, wait);
     try {
