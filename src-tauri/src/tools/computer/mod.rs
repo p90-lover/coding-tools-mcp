@@ -7,6 +7,7 @@ mod native;
 #[cfg(not(target_os = "windows"))]
 #[path = "unsupported.rs"]
 mod native;
+mod observe;
 pub mod permissions;
 pub mod schema;
 mod types;
@@ -15,6 +16,7 @@ use crate::tools::{
     workspace::{tool_ok, WorkspaceError},
     ToolContext,
 };
+use observe::{Condition, Observation};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -625,38 +627,45 @@ fn point_from_frame(l: &Lease, id: &str, x: i32, y: i32) -> Result<(i32, i32)> {
     let py = i64::from(current.y) + (i64::from(y) * i64::from(current.height) / h as i64);
     Ok((px as i32, py as i32))
 }
-fn find(l: &Lease, selector: &Selector, enabled: bool) -> Result<Control> {
-    check_same_lease(l, false)?;
-    let (controls, truncated) = native::inspect(&l.target)?;
-    // A truncated search cannot prove that the match is unique.
-    if truncated {
-        return Err(error(
-            "UIA_SEARCH_TRUNCATED",
-            "UIA budget reached; use a narrower application view or the minimal vision fallback",
-        ));
-    }
-    let matches: Vec<_> = controls
-        .into_iter()
-        .filter(|c| selector.matches(c) && !c.offscreen && (!enabled || c.enabled))
-        .collect();
-    if matches.len() != 1 {
-        return Err(error(if matches.is_empty(){"CONTROL_NOT_FOUND"}else{"CONTROL_AMBIGUOUS"},"No unique matching visible control. Refine the selector or use a fresh visual snapshot."));
-    }
-    Ok(matches.into_iter().next().expect("one match"))
+fn inspect_active_window(l: &Lease) -> Result<(Vec<Control>, bool)> {
+    check_same_lease(l, true)?;
+    let scanned = native::inspect(&l.target)?;
+    native::validate_identity(&l.target, false)?;
+    check_same_lease(l, true)?;
+    Ok(scanned)
 }
-fn wait_for(l: &Lease, selector: &Selector, timeout_ms: u64) -> Result<Value> {
+fn find(l: &Lease, selector: &Selector, enabled: bool) -> Result<Control> {
+    let (controls, truncated) = inspect_active_window(l)?;
+    let condition = if enabled {
+        Condition::Enabled
+    } else {
+        Condition::Visible
+    };
+    match observe::evaluate(controls, truncated, selector, condition)? {
+        Observation::Matched(control) => Ok(control),
+        _ => Err(error(
+            "CONTROL_NOT_FOUND",
+            "No matching visible control. Refine the selector or use a fresh snapshot.",
+        )),
+    }
+}
+fn wait_for(
+    l: &Lease,
+    selector: &Selector,
+    timeout_ms: u64,
+    condition: Condition,
+) -> Result<Value> {
     let start = Instant::now();
     let deadline = start + Duration::from_millis(timeout_ms);
     loop {
-        check_same_lease(l, false)?;
-        match find(l, selector, true) {
-            Ok(c) => {
-                return Ok(
-                    json!({"matched":true,"control":c,"elapsed_ms":start.elapsed().as_millis(),"wait_strategy":"check_first_win_event_with_bounded_poll_fallback"}),
-                )
+        let (controls, truncated) = inspect_active_window(l)?;
+        let observation = observe::evaluate(controls, truncated, selector, condition)?;
+        if !matches!(observation, Observation::Pending) {
+            let mut result = json!({"matched":true,"condition":condition.name(),"elapsed_ms":start.elapsed().as_millis(),"wait_strategy":"check_first_win_event_with_bounded_poll_fallback"});
+            if let Observation::Matched(control) = observation {
+                result["control"] = json!(control);
             }
-            Err(e) if e.code() == "CONTROL_NOT_FOUND" => {}
-            Err(e) => return Err(e),
+            return Ok(result);
         }
         if Instant::now() >= deadline {
             return Err(error(
@@ -746,7 +755,7 @@ fn execute_step(l: &Lease, step: &Step, id: &str, raw: &Value) -> Result<Value> 
         Step::Wait {
             selector,
             timeout_ms,
-        } => return wait_for(l, selector, *timeout_ms),
+        } => return wait_for(l, selector, *timeout_ms, Condition::Enabled),
         _ => {}
     }
     let digest = fingerprint(raw);
@@ -1155,6 +1164,17 @@ pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         ),
+        "computer_list_controls" => {
+            let selector = args.get("selector").map(selector_from).transpose()?;
+            let limit = args["limit"].as_u64().unwrap_or(observe::DEFAULT_LIMIT);
+            let (controls, truncated) = inspect_active_window(&l)?;
+            Ok(tool_ok(observe::list(
+                controls,
+                truncated,
+                selector.as_ref(),
+                limit as usize,
+            )))
+        }
         "computer_find_control" => Ok(tool_ok(
             json!({"control":find(&l,&selector_from(&args["selector"])?,true)?}),
         )),
@@ -1170,6 +1190,7 @@ pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value> {
                 &l,
                 &selector_from(&args["selector"])?,
                 timeout,
+                Condition::parse(args["condition"].as_str())?,
             )?))
         }
         "computer_action" => {

@@ -27,7 +27,10 @@ test("each computer_* call is named in words, and typed text never appears on sc
     "Clicking “File” (+2 more steps)");
   assert.equal(describeAction("computer_sequence", { resume_from_step: 2 }), "Continuing its steps");
   assert.equal(describeAction("computer_snapshot", {}), "Looking at the window");
+  assert.equal(describeAction("computer_list_controls", {}), "Reading the window’s controls");
   assert.equal(describeAction("computer_wait", { selector: { name: "OK" } }), "Waiting for “OK”");
+  assert.equal(describeAction("computer_wait", { selector: { name: "Progress" }, condition: "hidden" }), "Waiting for “Progress” to disappear");
+  assert.equal(describeAction("computer_wait", { selector: { name: "Done" }, condition: "visible" }), "Waiting for “Done” to appear");
   assert.equal(describeAction("computer_select_window", { activate: true }), "Bringing the window forward");
   assert.equal(describeAction("computer_select_window", {}), "Choosing a window");
   assert.equal(describeAction("computer_list_windows", {}), "Looking at the open windows");

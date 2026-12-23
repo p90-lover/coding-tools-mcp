@@ -53,6 +53,9 @@ function createComponentUpdater({
   let working = false;
   let stopped = false;
   let swapping = null;
+  // Each start() begins a new chain of checks; a check that finishes after a stop or restart does
+  // not schedule the next one for the chain it belonged to.
+  let chain = 0;
 
   async function check() {
     if (stopped || working || !enabled()) return null;
@@ -96,7 +99,8 @@ function createComponentUpdater({
       componentIdleMs: Math.max(0, now() - last),
       stagedForMs: now() - stagedAt,
     };
-    if (stopped || !readyToSwap(moment)) return null;
+    // A check may have started while the probe waited: never switch under a release being installed.
+    if (stopped || working || stagedAt === null || !readyToSwap(moment)) return null;
     working = true;
     swapping = (async () => {
       try {
@@ -128,9 +132,11 @@ function createComponentUpdater({
   function start() {
     void stop();
     stopped = false;
+    const current = ++chain;
     const schedule = (delay) => {
       checkTimer = setTimeout(async () => {
         await check();
+        if (stopped || chain !== current) return;
         schedule(checkIntervalMs);
       }, delay);
       checkTimer.unref?.();

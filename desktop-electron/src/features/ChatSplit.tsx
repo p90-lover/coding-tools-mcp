@@ -18,6 +18,7 @@ const MOVE_THRESHOLD_PX = 4;
 // While a drag hovers the host, dragover arrives about every 50 ms; this long without one, the
 // drag has ended somewhere that sent no dragend (dropped outside the window, a drag from outside).
 const DRAG_IDLE_MS = 400;
+const CHAT_TITLE = "[data-chat-split-title]";
 
 /**
  * Claude Code's split view host: the window's own chat (children, the primary pane) and the other
@@ -25,8 +26,9 @@ const DRAG_IDLE_MS = 400;
  * columns and the row split, a corner handle both; a chat dragged from the sidebar shows where it
  * would open; a pane dragged by its grip (or with Ctrl held) moves.
  */
-export function ChatSplit({ children, panes, focused, onFocus, weights, onWeights, rowSplit: savedRowSplit, onRowSplit, maxColumns, onMaxColumns, onDropChat, onMovePane }: {
+export function ChatSplit({ children, panes, mainChatId, focused, onFocus, weights, onWeights, rowSplit: savedRowSplit, onRowSplit, maxColumns, onMaxColumns, onDropChat, onMovePane, onSwapPanes }: {
   children: ReactNode;
+  mainChatId?: string;
   panes: (SplitPane & { content: ReactNode })[];
   focused: string;
   onFocus: (id: string) => void;
@@ -40,9 +42,12 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
   onDropChat?: (chat: DraggedChat, target: SplitDropTarget | null) => void;
   /** A pane (never the primary) dragged by its grip to a target. Not set: panes don't move. */
   onMovePane?: (id: string, target: SplitDropTarget) => void;
+  onSwapPanes?: (from: string, to: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const moveCleanup = useRef<(() => void) | null>(null);
+  const suppressTitleClick = useRef(false);
+  const [pickedPane, setPickedPane] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const rowSplit = clampRowSplit(savedRowSplit, size.height);
   const [drop, setDrop] = useState<SplitBadge | null>(null);
@@ -78,8 +83,32 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
   useEffect(() => () => clearTimeout(dragIdle.current), []);
   // Ctrl held over a split shows which panes can be moved by dragging anywhere on them.
   const movable = split && Boolean(onMovePane);
+  const canPickPane = split && Boolean(onSwapPanes);
   const paneLayout = JSON.stringify(panes.map(({ id, workspaceId, taskId, col, row }) => [id, workspaceId, taskId, col, row]));
   useLayoutEffect(() => () => moveCleanup.current?.(), [movable, paneLayout]);
+  useLayoutEffect(() => { setPickedPane(null); }, [canPickPane, paneLayout, mainChatId]);
+  useEffect(() => {
+    if (pickedPane === null) return;
+    const cancel = () => setPickedPane(null);
+    const outsideTitle = (event: PointerEvent) => {
+      const title = (event.target as Element | null)?.closest?.(CHAT_TITLE);
+      if (!title || !host.current?.contains(title)) cancel();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancel();
+    };
+    window.addEventListener("pointerdown", outsideTitle, true);
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("pointerdown", outsideTitle, true);
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [pickedPane]);
   useEffect(() => {
     if (!movable) return;
     const key = (event: KeyboardEvent) => setCtrlHeld(event.ctrlKey && !event.altKey);
@@ -126,6 +155,7 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
       if (!moving) {
         if (Math.abs(next.clientX - start.x) < MOVE_THRESHOLD_PX && Math.abs(next.clientY - start.y) < MOVE_THRESHOLD_PX) return;
         moving = true;
+        suppressTitleClick.current = true;
         hostElement.dataset.paneDragging = id;
       }
       target = targetAt(next);
@@ -303,11 +333,32 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
     role={split ? "region" : undefined} aria-label={split ? (id === "main" ? "Primary pane" : "Secondary pane") : undefined}
     aria-current={split && focused === id ? "true" : undefined} data-focused={focused === id ? "" : undefined}
     data-pane-immovable={split && (id === "main" || !onMovePane) ? "" : undefined}
+    data-pane-picked={pickedPane === id ? "" : undefined}
     style={{ gridColumn: col + 1, gridRow: row === 1 ? 2 : hasBelow(col) ? 1 : "1 / span 2" }}
-    onPointerDownCapture={() => { if (focused !== id) onFocus(id); }} onFocusCapture={() => { if (focused !== id) onFocus(id); }}
+    onPointerDownCapture={() => { suppressTitleClick.current = false; if (focused !== id) onFocus(id); }}
+    onFocusCapture={() => { if (focused !== id) onFocus(id); }}
     onPointerDown={(event) => {
-      // Ctrl+click keeps its meaning on links, buttons and fields (Ctrl+click a chat link, select a word).
-      if (event.ctrlKey && !event.altKey && !(event.target as Element).closest?.("a, button, input, textarea, select, [contenteditable]")) startMove(id, event);
+      const target = event.target as Element;
+      const title = target.closest?.(CHAT_TITLE);
+      if (pickedPane !== null) {
+        if (event.button === 0 && title) event.preventDefault();
+        return;
+      }
+      if (!event.ctrlKey || event.altKey) return;
+      if (canPickPane && id === "main" && event.button === 0 && title) event.preventDefault();
+      // Links, buttons and fields keep their normal Ctrl+click behavior.
+      if (!target.closest?.("a, button, input, textarea, select, [contenteditable]")) startMove(id, event);
+    }}
+    onClickCapture={(event) => {
+      if (!canPickPane || event.button !== 0 || event.altKey || event.shiftKey || event.metaKey || suppressTitleClick.current
+        || !(event.target as Element).closest?.(CHAT_TITLE) || (pickedPane === null && !event.ctrlKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pickedPane === null) setPickedPane(id);
+      else {
+        setPickedPane(null);
+        if (pickedPane !== id) onSwapPanes?.(pickedPane, id);
+      }
     }}>
     {content}
     {movable && id !== "main" ? <button type="button" aria-hidden="true" tabIndex={-1} className="cx-pane-grip" title="Move"
@@ -315,6 +366,7 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
   </div>;
 
   return <div ref={host} className="cx-split" data-split={split ? "" : undefined} data-ctrl-held={ctrlHeld ? "" : undefined}
+    data-title-move={canPickPane ? "" : undefined} data-pane-picking={pickedPane !== null ? "" : undefined}
     style={{ "--cx-col-tracks": tracks.map((weight) => `minmax(0, ${weight}fr)`).join(" "), "--cx-pane-row": rowSplit } as CSSProperties}
     onDragOver={dragOver} onDragLeave={dragLeave} onDrop={dropped}>
     {pane("main", 0, 0, children)}
@@ -322,6 +374,7 @@ export function ChatSplit({ children, panes, focused, onFocus, weights, onWeight
     {split ? tracks.slice(0, -1).map((_, index) => columnHandle(index)) : null}
     {split ? tracks.map((_, col) => hasBelow(col) ? rowHandle(col) : null) : null}
     {split ? tracks.slice(0, -1).map((_, index) => hasBelow(index) || hasBelow(index + 1) ? cornerHandle(index) : null) : null}
+    {pickedPane !== null ? <div className="cx-pane-pick-hint" role="status">Click another chat title to swap · Esc to cancel</div> : null}
     {moveLabel ? <div className="cx-pane-drag-label" aria-hidden="true" style={{ transform: `translate(${moveLabel.x}px, ${moveLabel.y}px)` }}>
       <span>{moveLabel.text}</span>
     </div> : null}

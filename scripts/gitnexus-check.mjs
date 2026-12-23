@@ -1,0 +1,240 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const VERSION = '1.6.12';
+const MiB = 1024 * 1024;
+const source = /\.(?:[cm]?[jt]sx?|go|py|rs|svelte|vue|java|cs|c|cpp|h|rb|php)$/i;
+const same = (a, b) => typeof a === 'string' && path.relative(a, b) === '';
+
+function git(cwd, ...args) {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, maxBuffer: 16 * MiB });
+  if (result.status !== 0) throw result.error ?? new Error(result.stderr || 'Git failed');
+  return result.stdout.trimEnd();
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export function resolveCli(root, override, probe) {
+  const entry = 'node_modules/gitnexus/dist/cli/index.js';
+  const candidates = override ? [path.resolve(override)] : [
+    path.join(root, '.tools/gitnexus-pinned', entry), path.join(root, entry),
+  ];
+  const failures = [];
+  for (const cli of candidates) {
+    if (!existsSync(cli)) continue;
+    const result = probe(cli);
+    if (result.status === 0 && result.stdout.trim() === VERSION) return cli;
+    failures.push(`${cli}: ${result.error?.message || result.stderr || result.stdout}`);
+  }
+  throw new Error(`No working GitNexus ${VERSION}. See AGENTS.md for the one-time install or set GITNEXUS_CLI to its dist/cli/index.js. ${failures.join('\n')}`);
+}
+
+function snapshot(repo) {
+  const head = git(repo, 'rev-parse', 'HEAD');
+  const files = git(repo, 'diff', '--no-ext-diff', '--ignore-cr-at-eol', '--name-only', '-z', 'HEAD', '--').split('\0').filter(Boolean);
+  return { head, files };
+}
+
+export function inspectIndex({ repo, storage, home }, { head, files }) {
+  const meta = readJson(path.join(storage, 'gitnexus.json'));
+  if (!meta) return 'missing metadata';
+  if (!same(meta.repoPath, repo) || !same(meta.storagePath, storage)) {
+    throw new Error('GitNexus index belongs to another checkout; refusing to overwrite it');
+  }
+  const db = statSync(path.join(storage, 'lbug'), { throwIfNoEntry: false });
+  if (!db?.isFile() || !db.size) return 'missing database';
+  if (meta.lastCommit !== head || meta.runnerIdentity?.cliVersion !== VERSION ||
+      meta.capabilities?.graph?.status !== 'available' || !meta.stats?.nodes || !meta.fileHashes) {
+    return 'stale or unfinished index';
+  }
+  const registry = readJson(path.join(home, 'registry.json')) ?? [];
+  if (!registry.some(entry => same(entry.path, repo) && same(entry.storagePath, storage) && entry.lastCommit === head)) {
+    return 'missing registration';
+  }
+  // A checkout can be edited, then restored, without HEAD ever moving.
+  for (const file of new Set([...files, ...(meta.indexCoverage?.dirtyPaths ?? [])])) {
+    if (!source.test(file)) continue;
+    const abs = path.resolve(repo, file);
+    const relative = path.relative(repo, abs);
+    if (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('Invalid indexed path');
+    const hash = existsSync(abs) ? createHash('sha256').update(readFileSync(abs)).digest('hex') : undefined;
+    if (hash !== meta.fileHashes[file]) return `changed or uncovered source: ${file}`;
+  }
+  return null;
+}
+
+// 1.6.12 can exit zero for an incomplete query. Keep diagnostic output out of the JSON stream.
+function incomplete(result) {
+  const warning = /PARTIAL RESULT:|LISTING CAPPED:|"(?:partial|truncated)":\s*true/;
+  return warning.test(result.stdout) || warning.test(result.stderr);
+}
+
+export function validateResult(command, result, files) {
+  if (result.error) throw result.error;
+  const text = result.stdout?.trim() ?? '';
+  if (result.status !== 0 || !text) throw new Error(`${command} failed (${result.signal ?? result.status}): ${text}\n${result.stderr}`);
+  if (incomplete(result)) throw new Error(`Incomplete ${command}: ${text}\n${result.stderr}`);
+  if (command === 'impact') {
+    const data = JSON.parse(text);
+    if (!data.target || !data.risk || data.error || data.partial || data.truncated) throw new Error(`Incomplete impact: ${text}`);
+  } else {
+    const count = /^(?:Changes: (\d+) files, (\d+) symbols|Diff touched (\d+) file\(s\))/.exec(text);
+    if (!count && text !== 'No changes detected.') throw new Error(`Unexpected detect-changes output: ${text}`);
+    if (count && !Number(count[2]) && files.some(file => source.test(file))) throw new Error(`No source symbols were mapped: ${text}`);
+    if (Number(count?.[1] ?? count?.[3] ?? 0) !== files.length) {
+      throw new Error(`Git reports ${files.length} changed files in this checkout, but GitNexus disagrees: ${text}`);
+    }
+  }
+  return text;
+}
+
+export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
+  const deadline = Date.now() + 600_000;
+  for (;;) {
+    try {
+      return await acquireFileLock(lock);
+    } catch (error) {
+      if (!(error instanceof FileLockBusyError)) throw error;
+      if (Date.now() >= deadline) throw new Error('Graph writer still busy after 10 minutes. No analysis started; check the current job before retrying.');
+    }
+    // Every contested native attempt starts PowerShell on Windows. Poll cheaply for release;
+    // only GitNexus may validate process identity and reclaim an abandoned lock.
+    console.error('Waiting for the shared graph writer; no new analysis started.');
+    for (let i = 0; i < 15 && existsSync(lock); i++) await wait(2000);
+  }
+}
+
+export function parserSettings(env) {
+  return {
+    GITNEXUS_WORKER_READY_TIMEOUT_MS: env.GITNEXUS_WORKER_READY_TIMEOUT_MS || '60000',
+    GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS: env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS || '180000',
+    GITNEXUS_PARSE_CHUNK_CONCURRENCY: '1',
+    GITNEXUS_PARSE_ROUND_BYTES: String(MiB),
+    // The shared AO workflow source exceeds GitNexus's default 512 KiB cutoff.
+    GITNEXUS_MAX_FILE_SIZE: env.GITNEXUS_MAX_FILE_SIZE || '1024',
+  };
+}
+
+async function analyze(cli, args, { cwd, env }) {
+  const child = spawn(process.execPath, ['--max-old-space-size=1536', cli, ...args], {
+    cwd, env, stdio: ['ignore', 2, 2],
+  });
+  const started = Date.now();
+  const report = () => console.error(`GitNexus analyzer PID ${child.pid} · ${Math.floor((Date.now() - started) / 1000)}s · ${cwd}`);
+  if (child.pid) report();
+  const timer = setInterval(report, 30_000);
+  try {
+    const [status, signal] = await once(child, 'close');
+    if (status !== 0) throw new Error(`GitNexus analyze failed (${signal ?? status}). See analyzer diagnostics above.`);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+export async function runGraphCheck(argv) {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
+    repo: { type: 'string', default: '.' }, scope: { type: 'string', default: 'all' }, refresh: { type: 'boolean' },
+  } });
+  const [command, target] = positionals;
+  if (values.scope !== 'all' || !(command === 'impact' && target && positionals.length === 2 ||
+      command === 'detect-changes' && positionals.length === 1)) {
+    throw new Error('Usage: node scripts/gitnexus-check.mjs (impact <symbol> | detect-changes --scope all) [--repo <checkout>] [--refresh]');
+  }
+  const repo = realpathSync.native(git(values.repo, 'rev-parse', '--show-toplevel'));
+  const root = path.dirname(git(import.meta.dirname, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const state = path.join(root, '.tools/graph-state');
+  const home = path.join(state, 'registry');
+  const tmp = path.join(state, 'tmp');
+  if (process.platform === 'win32' && /^c:/i.test(realpathSync.native(root))) throw new Error('Graph state must not be stored on C:');
+  mkdirSync(tmp, { recursive: true });
+  const env = {
+    ...process.env, ...parserSettings(process.env), TEMP: tmp, TMP: tmp, TMPDIR: tmp, GITNEXUS_LANG: 'en', GITNEXUS_HOME: home,
+    GITNEXUS_STORAGE_ROOT: path.join(state, 'indexes'), GITNEXUS_CONTENT_RETENTION: 'none',
+    GITNEXUS_MEMORY: 'off', GITNEXUS_LBUG_BUFFER_POOL_SIZE: String(512 * MiB),
+    GITNEXUS_NO_UPDATE_NOTIFIER: '1', GITNEXUS_LBUG_EXTENSION_INSTALL: 'never',
+  };
+  delete env.GITNEXUS_STORAGE_PATH;
+  const opts = { cwd: repo, env, encoding: 'utf8', maxBuffer: 16 * MiB };
+  const cli = resolveCli(root, process.env.GITNEXUS_CLI, file =>
+    spawnSync(process.execPath, [file, '--version'], { ...opts, timeout: 30000 }));
+  const storageModule = name => import(pathToFileURL(path.resolve(path.dirname(cli), `../storage/${name}.js`)));
+  const { storagePathFromRoot } = await storageModule('storage-resolver');
+  const locks = await storageModule('file-lock');
+  const storage = storagePathFromRoot(env.GITNEXUS_STORAGE_ROOT, repo);
+  const paths = { repo, storage, home };
+  const run = args => spawnSync(process.execPath, ['--max-old-space-size=1536', cli, ...args], opts);
+  const before = snapshot(repo);
+  console.error(`GitNexus ${VERSION}: ${repo} @ ${before.head} (${before.files.length} tracked changes)`);
+  if (command === 'detect-changes') {
+    const others = git(repo, 'ls-files', '--others', '--directory', '--exclude-standard', '-z');
+    if (others) {
+      const warning = 'Untracked files are outside GitNexus scope all. Stage intended additions before committing.';
+      if (!before.files.length) throw new Error(warning);
+      console.error(warning);
+    }
+  }
+  const refresh = async (reason, force) => {
+    console.error(`Graph refresh: ${reason ?? 'requested'}.`);
+    const unlock = await acquireGraphWriter(path.join(state, 'writer.lock'), locks);
+    try {
+      const current = snapshot(repo);
+      if (current.head !== before.head || current.files.join('\0') !== before.files.join('\0')) {
+        throw new Error('Checkout changed while waiting for the writer. No rebuild started; re-run on the final diff.');
+      }
+      const pending = inspectIndex(paths, before);
+      if (pending || force) {
+        const disk = statfsSync(state);
+        if (disk.bavail * disk.bsize < 3072 * MiB) throw new Error('Less than 3 GiB free for a graph refresh. No rebuild started.');
+        const args = ['analyze', repo, '--index-only', '--workers', '1', '--skip-fts', '--allow-duplicate-name'];
+        if ((force && pending !== 'missing metadata') || pending === 'missing database' ||
+            (!before.files.length && pending?.startsWith('changed or uncovered'))) args.push('--force');
+        await analyze(cli, args, opts);
+        const unresolved = inspectIndex(paths, before);
+        if (unresolved) throw new Error(`Index incomplete after refresh: ${unresolved}`);
+      }
+    } finally {
+      await unlock();
+    }
+  };
+  const reason = inspectIndex(paths, before);
+  if (reason || values.refresh) await refresh(reason, values.refresh);
+  const query = () => command === 'impact'
+    ? run([command, target, '--direction', 'upstream', '--repo', repo])
+    : spawnSync(process.execPath, ['--max-old-space-size=1536', path.join(import.meta.dirname, 'gitnexus-check-changes.mjs'), cli], opts);
+  let result = query();
+  if (command === 'detect-changes' && result.status === 2 && !values.refresh &&
+      result.stderr.includes('GitNexus symbol coverage mismatch:')) {
+    if (inspectIndex(paths, before)) throw new Error('Source or index changed during coverage verification. Re-run on the final diff.');
+    await refresh('symbol coverage mismatch; rebuilding once from the parse cache', true);
+    result = query();
+  } else if ((result.status === 0 || result.status === 1) && incomplete(result)) {
+    console.error('Incomplete graph result; retrying the same read once.');
+    result = query();
+  }
+  const output = validateResult(command, result, before.files);
+  const after = snapshot(repo);
+  if (before.head !== after.head || before.files.join('\0') !== after.files.join('\0') || inspectIndex(paths, after)) {
+    throw new Error('Worktree or index changed during the check. Re-run on the final diff.');
+  }
+  return output;
+}
+
+if (process.argv[1] && same(fileURLToPath(import.meta.url), process.argv[1])) {
+  runGraphCheck(process.argv.slice(2)).then(console.log).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

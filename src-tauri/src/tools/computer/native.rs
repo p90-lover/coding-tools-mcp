@@ -3,7 +3,7 @@ use super::{error, Bounds, Control, Result, Target};
 use std::collections::VecDeque;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{BOOL, PWSTR};
+use windows::core::{Interface, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -13,8 +13,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationElement, SetWinEventHook, UnhookWinEvent,
-    HWINEVENTHOOK,
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, SetWinEventHook,
+    UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -238,9 +238,10 @@ fn role(id: i32) -> String {
     .into()
 }
 fn control(e: &IUIAutomationElement, depth: u32) -> Result<Control> {
+    let property_unavailable = |_| failure("Control properties unavailable");
     let password = unsafe { e.CurrentIsPassword() }
-        .map(|v| v.as_bool())
-        .unwrap_or(true);
+        .map_err(property_unavailable)?
+        .as_bool();
     let rect = unsafe { e.CurrentBoundingRectangle() }
         .map_err(|_| failure("Control geometry unavailable"))?;
     Ok(Control {
@@ -249,22 +250,26 @@ fn control(e: &IUIAutomationElement, depth: u32) -> Result<Control> {
         } else {
             unsafe { e.CurrentName() }
                 .map(|s| s.to_string().chars().take(256).collect())
-                .unwrap_or_default()
+                .map_err(property_unavailable)?
         },
         automation_id: if password {
             String::new()
         } else {
             unsafe { e.CurrentAutomationId() }
                 .map(|s| s.to_string().chars().take(256).collect())
-                .unwrap_or_default()
+                .map_err(property_unavailable)?
         },
-        role: role(unsafe { e.CurrentControlType() }.map(|v| v.0).unwrap_or(0)),
+        role: role(
+            unsafe { e.CurrentControlType() }
+                .map_err(property_unavailable)?
+                .0,
+        ),
         enabled: unsafe { e.CurrentIsEnabled() }
-            .map(|v| v.as_bool())
-            .unwrap_or(false),
+            .map_err(property_unavailable)?
+            .as_bool(),
         offscreen: unsafe { e.CurrentIsOffscreen() }
-            .map(|v| v.as_bool())
-            .unwrap_or(true),
+            .map_err(property_unavailable)?
+            .as_bool(),
         password,
         focused: unsafe { e.CurrentHasKeyboardFocus() }
             .map(|v| v.as_bool())
@@ -278,6 +283,25 @@ fn control(e: &IUIAutomationElement, depth: u32) -> Result<Control> {
         depth,
     })
 }
+fn neighbor(
+    walker: &IUIAutomationTreeWalker,
+    node: &IUIAutomationElement,
+    first_child: bool,
+) -> windows::core::Result<Option<IUIAutomationElement>> {
+    let mut result = std::ptr::null_mut();
+    let vtable = Interface::vtable(walker);
+    let get = if first_child {
+        vtable.GetFirstChildElement
+    } else {
+        vtable.GetNextSiblingElement
+    };
+    // The generated wrapper converts a successful null result into an error; null is the normal end of a UIA branch.
+    unsafe {
+        get(walker.as_raw(), node.as_raw(), &mut result).ok()?;
+        Ok((!result.is_null()).then(|| IUIAutomationElement::from_raw(result)))
+    }
+}
+
 pub fn inspect(target: &Target) -> Result<(Vec<Control>, bool)> {
     let _dpi = capture_backend::physical_dpi()?;
     validate_target(target, false)?;
@@ -291,37 +315,54 @@ pub fn inspect(target: &Target) -> Result<(Vec<Control>, bool)> {
     let mut pending = VecDeque::from([(root, 0u32)]);
     let mut controls = Vec::new();
     let mut truncated = false;
+    let mut visited = 0;
+    let budget = Duration::from_secs(2);
     while let Some((node, depth)) = pending.pop_front() {
-        if controls.len() >= 256 || start.elapsed() > Duration::from_secs(2) {
+        if visited >= 256 || start.elapsed() >= budget {
             truncated = true;
             break;
         }
-        if unsafe { node.CurrentProcessId() }.unwrap_or(0) as u32 != target.pid {
-            continue;
-        }
-        if let Ok(c) = control(&node, depth) {
-            controls.push(c);
-        }
-        if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
-            if depth >= 10 {
+        visited += 1;
+        match unsafe { node.CurrentProcessId() } {
+            Ok(pid) if pid as u32 == target.pid => {}
+            Ok(_) if depth != 0 => continue,
+            _ => {
                 truncated = true;
                 continue;
             }
-            loop {
-                if pending.len() + controls.len() >= 256 || start.elapsed() > Duration::from_secs(2)
-                {
+        }
+        match control(&node, depth) {
+            Ok(c) => controls.push(c),
+            Err(_) => truncated = true,
+        }
+        if start.elapsed() >= budget {
+            truncated = true;
+            break;
+        }
+        let mut child = match neighbor(&walker, &node, true) {
+            Ok(child) => child,
+            Err(_) => {
+                truncated = true;
+                continue;
+            }
+        };
+        while let Some(element) = child {
+            if depth >= 10 || visited + pending.len() >= 256 || start.elapsed() >= budget {
+                truncated = true;
+                break;
+            }
+            let next = neighbor(&walker, &element, false);
+            pending.push_back((element, depth + 1));
+            match next {
+                Ok(next) => child = next,
+                Err(_) => {
                     truncated = true;
                     break;
-                }
-                pending.push_back((child.clone(), depth + 1));
-                match unsafe { walker.GetNextSiblingElement(&child) } {
-                    Ok(next) => child = next,
-                    Err(_) => break,
                 }
             }
         }
     }
-    Ok((controls, truncated))
+    Ok((controls, truncated || start.elapsed() >= budget))
 }
 pub(super) fn modifiers_clear() -> Result<()> {
     for code in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {

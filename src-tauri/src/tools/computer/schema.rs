@@ -5,6 +5,7 @@ pub const NAMES: &[&str] = &[
     "computer_snapshot",
     "computer_list_windows",
     "computer_select_window",
+    "computer_list_controls",
     "computer_find_control",
     "computer_wait",
     "computer_action",
@@ -51,12 +52,17 @@ pub fn input(name: &str) -> Value {
             required.extend(["window_id", "pid"]);
         }
         "computer_snapshot" => properties["include_ui"] = json!({"type":"boolean","default":true}),
+        "computer_list_controls" => {
+            properties["selector"] = selector();
+            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":super::observe::MAX_LIMIT,"default":super::observe::DEFAULT_LIMIT});
+        }
         "computer_find_control" | "computer_wait" => {
             properties["selector"] = selector();
             required.push("selector");
             if name == "computer_wait" {
                 properties["timeout_ms"] =
                     json!({"type":"integer","minimum":1,"maximum":15000,"default":5000});
+                properties["condition"] = json!({"type":"string","enum":["enabled","visible","hidden"],"default":"enabled","description":"enabled: one visible enabled match; visible: one visible match even if disabled; hidden: no visible match in a complete scan"});
             }
         }
         "computer_action" | "computer_sequence" => {
@@ -120,6 +126,14 @@ pub(super) fn validate(name: &str, args: &Value) -> super::Result<()> {
             ));
         }
     }
+    if name == "computer_list_controls"
+        && obj
+            .get("limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|limit| !(1..=super::observe::MAX_LIMIT).contains(&limit))
+    {
+        return Err(super::error("INVALID_INPUT", "limit must be 1–50"));
+    }
     if name == "computer_action" {
         let legacy =
             obj.contains_key("step") && !obj.contains_key("method") && !obj.contains_key("params");
@@ -138,6 +152,27 @@ pub(super) fn validate(name: &str, args: &Value) -> super::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_listing_is_scoped_and_bounded() {
+        let name = "computer_list_controls";
+        assert!(validate(name, &json!({"session_id":"s"})).is_ok());
+        assert!(validate(
+            name,
+            &json!({"session_id":"s","selector":{"role":"Button"},"limit":50})
+        )
+        .is_ok());
+        for args in [
+            json!({}),
+            json!({"session_id":"s","limit":0}),
+            json!({"session_id":"s","limit":51}),
+            json!({"session_id":"s","limit":"1"}),
+            json!({"session_id":"s","window_id":1}),
+            json!({"session_id":"s","save_to":"file"}),
+        ] {
+            assert!(validate(name, &args).is_err(), "{args}");
+        }
+    }
+
     #[test]
     fn native_action_shape_is_additive_and_unambiguous() {
         assert!(validate(

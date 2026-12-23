@@ -3079,3 +3079,90 @@ test("the bridge daemon starts from a worker, and a stop issued while it starts 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("recovery gives up after five failed attempts in a row, however long each takes to fail", async (t) => {
+  // Bug hunt 2026-11-24 S3: the cap counted attempts within 60 s, but a failing daemon recovery waits
+  // ~60 s for the proxy (a tunnel up to 120 s): every attempt found the window empty, so a daemon that
+  // never became healthy was respawned about once a minute forever.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-slow-recovery-"));
+  const operations = [];
+  const supervisor = new RuntimeSupervisor({
+    app: { getVersion: () => "0.2.0", isPackaged: false },
+    logger: { info() {}, warn() {}, error() {} },
+    sourceRoot: root, coreHome: root, browserDescriptorPath: path.join(root, "launcher.json"),
+    publishOperation: operation => operations.push(operation),
+  });
+  let attempts = 0;
+  supervisor.recover = async () => { attempts += 1; t.mock.timers.setTime(Date.now() + 61_000); throw new Error("proxy never became ready"); };
+  const flush = async () => { for (let index = 0; index < 5; index++) await new Promise(resolve => setImmediate(resolve)); };
+  try {
+    supervisor.scheduleRecovery("daemon");
+    for (let cycle = 0; cycle < 12 && supervisor.restartTimers.daemon; cycle++) {
+      t.mock.timers.tick(120_000);
+      await flush();
+    }
+    assert.equal(attempts, MAX_RESTARTS_PER_WINDOW, `tried ${attempts} times`);
+    assert.equal(supervisor.restartTimers.daemon, null);
+    assert.match(operations.at(-1)?.message ?? "", /automatic restart is disabled/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a daemon whose shutdown failed is watched again, and Refresh bridge waits out a lifecycle operation", async () => {
+  // Bug hunt 2026-11-24 S4: shutdownDaemon marked the daemon as expected to exit before asking it to
+  // stop; when the request failed and the daemon was resumed, its later crash read as expected and
+  // was never recovered. S5: restartDaemonOnly ran beside a start, stop or recovery, spawning a
+  // second daemon on a contested port.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-daemon-shutdown-"));
+  const supervisor = new RuntimeSupervisor({
+    app: { getVersion: () => "0.2.0", isPackaged: false },
+    logger: { info() {}, warn() {}, error() {} },
+    sourceRoot: root, coreHome: root, browserDescriptorPath: path.join(root, "launcher.json"),
+  });
+  try {
+    const child = { pid: 4242, exitCode: null, signalCode: null, once() {}, on() {} };
+    supervisor.daemon = child;
+    supervisor.control = async () => ({ status: "error" });
+    await assert.rejects(supervisor.shutdownDaemon({ port: 1 }), /did not acknowledge/);
+    assert.equal(supervisor.expectedExits.has(child), false, "a later exit of the resumed daemon is a crash again");
+
+    supervisor.readConfig = () => ({ port: 1 });
+    let spawned = 0;
+    supervisor.startDaemon = async () => { spawned += 1; };
+    supervisor.daemon = null;
+    let finish;
+    const recovery = new Promise((resolve) => { finish = resolve; });
+    supervisor.recoveryTasks.add(recovery);
+    await assert.rejects(supervisor.restartDaemonOnly(), /lifecycle operation/);
+    assert.equal(spawned, 0, "no second daemon beside the recovery");
+    finish();
+    supervisor.recoveryTasks.delete(recovery);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the bridge watchdog and Refresh bridge never start the bridge once quit has begun", () => {
+  // Bug hunt 2026-11-24 S6: the watchdog checked quitting only on entry, then waited seconds on its
+  // health checks before startIfConfigured(), which could start a detached bridge after quit.
+  const main = fs.readFileSync(path.join(__dirname, "../electron/main.cjs"), "utf8");
+  const restart = main.indexOf('logger.warn("runtime.watchdog_restart", miss);');
+  const start = main.indexOf("await runtimeSupervisor.startIfConfigured();", restart);
+  assert.ok(restart > 0 && start > restart);
+  assert.match(main.slice(restart, start), /if \(quitting \|\| shutdownInProgress\) return;/);
+  assert.match(main, /bridge: \(\) => \{\s*if \(quitting \|\| shutdownInProgress\) throw new Error\("Launcher shutdown is already in progress"\);/);
+});
+
+test("quit waits for the runtime's startup only so long, and a startup stops once quit begins", () => {
+  // Bug hunt 2026-11-24 S7: requestQuit awaited the runtime startup with no deadline (an upgrade
+  // waits for the browser's sign-in refresh unbounded, each idle wait up to minutes), and the startup
+  // went on starting the bridge meanwhile; Quit looked hung and every further click was refused.
+  const main = fs.readFileSync(path.join(__dirname, "../electron/main.cjs"), "utf8");
+  const quit = main.slice(main.indexOf("async function requestQuit"), main.indexOf("async function requestQuit") + 4000);
+  assert.match(quit, /await Promise\.race\(\[\s*Promise\.allSettled\(\[runtimeStartupInFlight, codexBridgeConnectInFlight\]\.filter\(Boolean\)\),\s*delay\(QUIT_STARTUP_WAIT_MS\)/);
+  const startup = main.slice(main.indexOf("function startManagedRuntime"), main.indexOf("function startManagedRuntime") + 5000);
+  const checks = startup.match(/if \(quitting\) return \{ status: "cancelled", reason: "quitting" \};/g) ?? [];
+  assert.ok(checks.length >= 3, `the startup checks for quit between its steps (${checks.length})`);
+});

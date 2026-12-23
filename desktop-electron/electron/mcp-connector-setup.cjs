@@ -228,6 +228,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
   let errorCause = null;
   const causeWord = (value) => String(value ?? "").toLowerCase().replace(/[^a-z0-9_.+/-]/g, "").slice(0, 60) || "none";
   let navigationRequest = null, navigationAccountId = null, navigationVersion = 0;
+  const connectors = new Map();
   const header = (headers, wanted) => {
     const key = Object.keys(headers || {}).find(name => name.toLowerCase() === wanted);
     return key && typeof headers[key] === "string" ? headers[key] : null;
@@ -275,6 +276,10 @@ async function observeMcpSetupContext(contents, tunnelId) {
       if (url.origin === "https://chatgpt.com" && ((request.method === "POST"
         && url.pathname === "/backend-api/aip/connectors/mcp/list_accessible")
         || (request.method === "GET" && url.pathname === "/backend-api/ps/plugins/list"))) kind = "chatgpt";
+      // ASDK plugin detail pages no longer expose #custom-connector-tunnel-id; the page still
+      // fetches the connector metadata, which includes the saved tunnel_id.
+      if (url.origin === "https://chatgpt.com" && request.method === "GET"
+        && /^\/backend-api\/aip\/connectors\/asdk_app_[a-f0-9]+$/i.test(url.pathname)) kind = "asdk";
       if (url.origin === "https://api.openai.com") {
         if (request.method === "POST" && url.pathname === "/v1/dashboard/onboarding/login") kind = "login";
         else if (request.method === "GET" && url.pathname === "/v1/dashboard/organization/permissions") kind = "permissions";
@@ -302,7 +307,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
       latest.set(fact.key, fact.sequence);
       // Invalidate captured proof as soon as a different context is requested, before its response.
       if (kind === "chatgpt" && activeAccountId !== fact.account) { activeAccountId = null; selectionVersion++; }
-      else if (kind !== "chatgpt" && kind !== "login") {
+      else if (kind !== "chatgpt" && kind !== "login" && kind !== "asdk") {
         if (!fact.org) { if (organizationId !== null) platformSelectionVersion++; organizationId = null; }
         else {
           const data = organizations.get(fact.org) || { permissions: null, tunnels: null };
@@ -334,7 +339,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
       // The page dropped its own request (a tab switch, a re-render, Platform's sign-in redirect):
       // no answer either way, so nothing is confirmed and nothing failed. Sending it already cleared
       // any different context it asked for, so only a later answered request can confirm that.
-      if (params.canceled === true) return;
+      if (params.canceled === true || fact.kind === "asdk") return;
       failed(fact, null, `load_failed:${causeWord(params.errorText)}`); return;
     }
     if (method === "Network.responseReceived") {
@@ -348,6 +353,13 @@ async function observeMcpSetupContext(contents, tunnelId) {
         requests.delete(id);
         failed(fact, null, "signed_out", CHATGPT_SIGNED_OUT);
         return;
+      }
+      if (fact.kind === "asdk") {
+        if (url.origin !== fact.origin || url.pathname !== fact.path || !Number.isInteger(status)
+          || !mimeType.includes("application/json") || status < 200 || status >= 300) {
+          requests.delete(id); return;
+        }
+        fact.responseOk = true; return;
       }
       if (url.origin !== fact.origin || url.pathname !== fact.path || !Number.isInteger(status) || !mimeType.includes("application/json")) {
         requests.delete(id);
@@ -366,16 +378,28 @@ async function observeMcpSetupContext(contents, tunnelId) {
     if (method !== "Network.loadingFinished") return;
     requests.delete(id);
     if (!fact.responseOk || (typeof params.encodedDataLength === "number" && params.encodedDataLength > limit)
-      || (fact.kind !== "login" && !fact.org)) {
+      || (fact.kind !== "login" && fact.kind !== "asdk" && !fact.org)) {
       failed(fact, null, !fact.responseOk ? "no_response" : fact.kind !== "login" && !fact.org ? "no_org" : "too_large");
       return;
     }
     void client.sendCommand("Network.getResponseBody", { requestId: id }).then(result => {
-      if (disposed || latest.get(fact.key) !== fact.sequence || fact.identityVersion !== platformIdentityVersion) return;
+      if (disposed || latest.get(fact.key) !== fact.sequence
+        || (fact.kind !== "asdk" && fact.identityVersion !== platformIdentityVersion)) return;
       if (typeof result?.body !== "string" || result.body.length > (result.base64Encoded ? Math.ceil(limit / 3) * 4 : limit)) throw unavailable();
       const text = result.base64Encoded ? Buffer.from(result.body, "base64").toString("utf8") : result.body;
       if (Buffer.byteLength(text) > limit) throw unavailable();
       const json = JSON.parse(text);
+      if (fact.kind === "asdk") {
+        const id = typeof json?.id === "string" && /^asdk_app_[a-f0-9]+$/i.test(json.id) ? json.id.toLowerCase() : null;
+        const name = typeof json?.name === "string" && json.name.trim() && json.name.length <= 200 ? json.name.trim() : null;
+        const capturedTunnel = typeof json?.tunnel_id === "string" && /^tunnel_[a-f0-9]{32}$/.test(json.tunnel_id) ? json.tunnel_id : null;
+        const pathId = String(fact.path || "").match(/\/(asdk_app_[a-f0-9]+)$/i)?.[1]?.toLowerCase();
+        if (id && name && capturedTunnel && json.connector_type === "MCP" && pathId === id) {
+          connectors.set(id, { id, name, tunnelId: capturedTunnel, connectorType: "MCP" });
+          metadataVersion++;
+        }
+        return;
+      }
       if (fact.kind === "login") {
         if (typeof json?.user?.id !== "string" || !/^user-[A-Za-z0-9_-]{1,120}$/.test(json.user.id)
           || !Array.isArray(json.user.orgs?.data) || json.user.orgs.data.length > 1024) throw unavailable();
@@ -399,7 +423,8 @@ async function observeMcpSetupContext(contents, tunnelId) {
       }
       metadataVersion++;
     }).catch(problem => {
-      if (latest.get(fact.key) !== fact.sequence || fact.identityVersion !== platformIdentityVersion) return;
+      if (latest.get(fact.key) !== fact.sequence
+        || fact.kind === "asdk" || fact.identityVersion !== platformIdentityVersion) return;
       // Not JSON, JSON of the wrong shape or size, or a body Chromium no longer holds.
       failed(fact, null, problem instanceof SyntaxError ? "body_parse"
         : problem?.message === unavailable().message ? "body_shape" : "body_read");
@@ -412,7 +437,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
     client.off("detach", onDetach);
     if (attached) { try { client.detach(); } catch {} }
     attached = false;
-    requests.clear(); organizations.clear(); latest.clear(); user = null;
+    requests.clear(); organizations.clear(); latest.clear(); connectors.clear(); user = null;
     navigationRequest = null; navigationAccountId = null;
   };
   try {
@@ -423,6 +448,7 @@ async function observeMcpSetupContext(contents, tunnelId) {
   return {
     snapshot: () => structuredClone({ activeAccountId, selectionVersion, navigationAccountId, navigationVersion,
       platformSelectionVersion, platformIdentityVersion, metadataVersion, error, errorCause,
+      connectors: [...connectors.values()],
       platform: { user, organizationId, permissions: organizations.get(organizationId)?.permissions ?? null,
         tunnels: organizations.get(organizationId)?.tunnels ?? null } }),
     // The failure as an error, or null: its message stays the words the connector command maps
@@ -1020,6 +1046,24 @@ function extensionHelpersSource({ testLegacy = false } = {}) {
 })();`;
 }
 
+function asdkConnectorIdFromPluginPath(pathname) {
+  const match = String(pathname || "").match(/^\/plugins\/plugin_(asdk_app_[a-f0-9]+)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function asdkIdentityLook(snapshot, settings, pluginPath) {
+  const id = asdkConnectorIdFromPluginPath(pluginPath);
+  if (!id) return { status: "inapplicable" };
+  const found = (snapshot && Array.isArray(snapshot.connectors) ? snapshot.connectors : [])
+    .find(entry => String(entry?.id || "").toLowerCase() === id);
+  if (!found) return { status: "missing" };
+  if (found.connectorType !== "MCP" || found.tunnelId !== settings?.tunnelId) return { status: "mismatch" };
+  if (String(found.name || "").replace(/\s+/g, " ").trim() !== String(settings?.name || "").replace(/\s+/g, " ").trim()) {
+    return { status: "mismatch" };
+  }
+  return { status: "verified", identity: { verified: true, href: pluginPath, name: settings.name, tunnelId: found.tunnelId } };
+}
+
 /**
  * Creates the ChatGPT connector for the main tunnel, or with `target` ({ tunnelId, partition }) for
  * an extra tunnel in its account's browser partition; the caller records an extra tunnel's connector.
@@ -1206,24 +1250,76 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
         platformPhase = false;
         await navigate("https://chatgpt.com/plugins?view=personal");
         initial = await evidence(snapshot => snapshot.activeAccountId);
-        if (initial.activeAccountId !== context.workspaceId) throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+        // Returning from Platform can drop the ChatGPT workspace selection; restore the
+        // already-verified workspace instead of treating that as a context change.
+        if (initial.activeAccountId !== context.workspaceId) {
+          if (context.workspaceStructure !== "workspace" || !context.workspaceName) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          const membership = await popup.webContents.executeJavaScript(chatGptMcpContextScript(context.workspaceId), true);
+          checkHost();
+          if (membership.userId !== context.userId || membership.workspaceId !== context.workspaceId
+            || membership.workspaceRole !== context.workspaceRole
+            || membership.workspaceStructure !== context.workspaceStructure) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          await popup.webContents.executeJavaScript(extensionHelpersSource(), true);
+          const beforeNavigation = observer.snapshot();
+          navigating = true;
+          try {
+            await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.selectWorkspace(${JSON.stringify(context.workspaceName)})`, true);
+            await evidence(snapshot => snapshot.activeAccountId === context.workspaceId
+              || (snapshot.navigationVersion > beforeNavigation.navigationVersion && snapshot.navigationAccountId === context.workspaceId));
+          } finally { navigating = false; }
+          await navigate("https://chatgpt.com/plugins?view=personal");
+          initial = await evidence(snapshot => snapshot.activeAccountId === context.workspaceId);
+          const restored = await popup.webContents.executeJavaScript(chatGptMcpContextScript(initial.activeAccountId), true);
+          checkHost();
+          if (initial.activeAccountId !== context.workspaceId || restored.userId !== context.userId
+            || restored.workspaceId !== context.workspaceId || restored.workspaceRole !== context.workspaceRole
+            || restored.workspaceStructure !== context.workspaceStructure) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+        }
       }
       const freshContext = async () => {
         checkHost();
-        const before = observer.snapshot(), version = navigationVersion;
+        const before = observer.snapshot();
         const matches = snapshot => !snapshot.error && snapshot.activeAccountId === context.workspaceId
           && snapshot.selectionVersion === initial.selectionVersion
           && snapshot.platformSelectionVersion === initial.platformSelectionVersion
           && snapshot.platformIdentityVersion === initial.platformIdentityVersion && snapshot.metadataVersion === initial.metadataVersion;
-        if (navigationChanged || !matches(before) || context.workspaceId !== initial.activeAccountId
-          || new URL(popup.webContents.getURL()).pathname !== expectedPath) throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
-        const current = await popup.webContents.executeJavaScript(chatGptMcpContextScript(before.activeAccountId), true);
+        const pathMatches = () => new URL(popup.webContents.getURL()).pathname === expectedPath;
+        // Live 2026-11-19: after Platform returned and the intended workspace was restored, Connect
+        // still threw on this check. ChatGPT's plugins page did an in-place same-path navigation,
+        // and a late Platform metadata body arrived during the context read. Neither changes the
+        // verified user or workspace. Adopt a new baseline when only those observation versions
+        // moved, and keep failing when the account, workspace, page, or unexpected navigation did.
+        const adoptBaseline = async snapshot => {
+          if (!shared && !existingOnly) {
+            snapshot = await evidence(item => !item.error && item.activeAccountId === context.workspaceId
+              && item.platform.user && item.platform.organizationId && item.platform.permissions && item.platform.tunnels);
+          } else if (!matches(snapshot)) {
+            snapshot = await evidence(item => !item.error && item.activeAccountId === context.workspaceId);
+          }
+          if (navigationChanged || !pathMatches() || snapshot.activeAccountId !== context.workspaceId) {
+            throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+          }
+          initial = snapshot;
+          return snapshot;
+        };
+        if (navigationChanged || before.error || before.activeAccountId !== context.workspaceId
+          || context.workspaceId !== initial.activeAccountId || !pathMatches()) {
+          throw new Error("The MCP account or workspace context changed. Retry in the intended workspace.");
+        }
+        if (!matches(before)) await adoptBaseline(before);
+        const current = await popup.webContents.executeJavaScript(chatGptMcpContextScript(context.workspaceId), true);
         checkHost();
-        const after = observer.snapshot();
+        let after = observer.snapshot();
         // Which check moved, for the log only (mcpConnectorFailureCause): the card keeps one message.
-        const moved = navigationChanged || version !== navigationVersion ? "navigation"
-          : !matches(after) ? (after.error ? "observer" : after.activeAccountId !== context.workspaceId ? "account"
-            : after.selectionVersion !== initial.selectionVersion ? "selection" : "metadata")
+        // A moved selection or metadata version alone is adopted below.
+        const moved = navigationChanged || !pathMatches() ? "navigation" : after.error ? "observer"
+          : after.activeAccountId !== context.workspaceId ? "account"
           : current.userId !== context.userId ? "user" : current.workspaceId !== context.workspaceId ? "workspace"
           : current.workspaceRole !== context.workspaceRole ? "role"
           : current.workspaceStructure !== context.workspaceStructure ? "structure" : null;
@@ -1231,6 +1327,7 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
           throw Object.assign(new Error("The MCP authentication or workspace context changed. Retry in the intended workspace."),
             { ownershipCause: `context:${moved}` });
         }
+        if (!matches(after)) after = await adoptBaseline(after);
         if (shared) {
           if (current.workspaceStructure !== "workspace" || shared.workspaceId !== current.workspaceId
             || shared.memberUserId !== current.userId || shared.tunnelId !== settings.tunnelId) {
@@ -1273,11 +1370,34 @@ async function createConfiguredConnector({ app, BrowserWindow, browserHost, runt
       if (prepared.existing && !shared) {
         await freshContext();
         await popup.webContents.executeJavaScript(extensionHelpersSource(), true);
-        const identity = await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.inspectTunnelConnectorIdentity(${JSON.stringify(settings)})`, true)
-          .catch(error => withPageState(popup, error));
+        let identity, unverified = null;
+        try {
+          identity = await popup.webContents.executeJavaScript(`globalThis.__codingToolsConnectorHelpers.inspectTunnelConnectorIdentity(${JSON.stringify(settings)})`, true);
+        } catch (error) {
+          // withPageState adds the page's reason and always throws.
+          unverified = await withPageState(popup, error).catch(described => described);
+          if (unverified?.message !== UNVERIFIED_CONNECTOR) throw unverified;
+        }
         await freshContext();
         if (identity?.verified !== true || identity.name !== settings.name || identity.tunnelId !== settings.tunnelId
-          || identity.href !== url.pathname) throw Object.assign(new Error(UNVERIFIED_CONNECTOR), { ownershipCause: "identity:host-check" });
+          || identity.href !== url.pathname) {
+          unverified ??= Object.assign(new Error(UNVERIFIED_CONNECTOR), { ownershipCause: "identity:host-check" });
+          // The page read another name or tunnel: nothing overrules that.
+          if (/^identity:(?:name|tunnel)-differs$/.test(unverified.ownershipCause ?? "")) throw unverified;
+          // ChatGPT's ASDK plugin page no longer exposes #custom-connector-tunnel-id; the page's
+          // own connector metadata still names the saved tunnel.
+          const deadline = Date.now() + 8_000;
+          let look = asdkIdentityLook(observer.snapshot(), settings, url.pathname);
+          while (look.status === "missing" && Date.now() < deadline && !popup.isDestroyed()) {
+            checkHost();
+            if (observer.snapshot().error) throw observer.failure();
+            await new Promise(resolve => setTimeout(resolve, 50));
+            look = asdkIdentityLook(observer.snapshot(), settings, url.pathname);
+          }
+          await freshContext();
+          if (look.status !== "verified") throw unverified;
+          identity = look.identity;
+        }
       }
       const createdContext = await freshContext();
       // Retain verified creation for consent retries without replacing other accounts' provenance.

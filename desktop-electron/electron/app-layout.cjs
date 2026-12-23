@@ -692,7 +692,7 @@ const DEFAULT_APP_LAYOUT = Object.freeze({
           belongsIn: "Desktop Automation Tools",
           items: [
             "Screen & Window Vision: capture_screenshot, capture_window, capture_process, list_windows, list_displays, list_monitors, ocr_screen, vision_status",
-            "Computer Control: computer_status, computer_list_windows, computer_select_window, computer_snapshot, computer_find_control, computer_action, computer_sequence, computer_wait, computer_stop, computer_guide, computer_route",
+            "Computer Control: computer_status, computer_list_windows, computer_select_window, computer_snapshot, computer_list_controls, computer_find_control, computer_action, computer_sequence, computer_wait, computer_stop, computer_guide, computer_route",
           ],
           note: "Requires user consent per app window and shows a live Stop bar at the top of the screen.",
         },

@@ -170,8 +170,13 @@ function describeAction(tool, args = {}) {
       return `${stepLabel(steps[0])}${more ? ` (+${more} more step${more === 1 ? "" : "s"})` : ""}`;
     }
     case "computer_snapshot": return "Looking at the window";
+    case "computer_list_controls": return "Reading the window’s controls";
     case "computer_find_control": return `Looking for ${quoted(args?.selector?.name || args?.selector?.automation_id) || "a control"}`;
-    case "computer_wait": return `Waiting for ${quoted(args?.selector?.name || args?.selector?.automation_id) || "a control"}`;
+    case "computer_wait": {
+      const target = quoted(args?.selector?.name || args?.selector?.automation_id) || "a control";
+      const condition = args?.condition === "hidden" ? " to disappear" : args?.condition === "visible" ? " to appear" : "";
+      return `Waiting for ${target}${condition}`;
+    }
     case "computer_list_windows": return "Looking at the open windows";
     case "computer_select_window": return args?.activate ? "Bringing the window forward" : "Choosing a window";
     default: return null;

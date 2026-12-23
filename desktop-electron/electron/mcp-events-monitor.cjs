@@ -98,6 +98,7 @@ function createMcpEventMonitor({
   const sentAt = [];
   let timer = null;
   let ticking = false;
+  let rateLimited = false;
 
   async function deliver(entry) {
     try {
@@ -114,14 +115,18 @@ function createMcpEventMonitor({
       const cutoff = now() - REPORT_WINDOW_MS;
       while (sentAt.length && sentAt[0] < cutoff) sentAt.shift();
       if (sentAt.length >= MAX_REPORTS_PER_WINDOW) {
-        logger?.warn?.("mcp_events.rate_limited", { event: entry.event });
-        return;
+        // An incident held back is offered again at every check (30 s): said once while limited.
+        if (!rateLimited) logger?.warn?.("mcp_events.rate_limited", { event: entry.event });
+        rateLimited = true;
+        return false;
       }
+      rateLimited = false;
       sentAt.push(now());
     }
     pending.push(entry);
     while (pending.length > MAX_PENDING) pending.shift();
     void flush();
+    return true;
   }
 
   let flushing = null;
@@ -129,8 +134,11 @@ function createMcpEventMonitor({
     if (flushing) return flushing;
     flushing = (async () => {
       while (pending.length) {
-        if (!await deliver(pending[0])) break;
-        pending.shift();
+        const entry = pending[0];
+        if (!await deliver(entry)) break;
+        // A full queue may have dropped this entry while it was sent: remove it, not whatever is first now.
+        const index = pending.indexOf(entry);
+        if (index !== -1) pending.splice(index, 1);
       }
     })().finally(() => { flushing = null; });
     return flushing;
@@ -141,12 +149,14 @@ function createMcpEventMonitor({
     if (open.has(key)) return false;
     const at = now();
     const incidentId = fixedId ?? `${key}@${at}`;
-    open.set(key, { event, incidentId });
-    enqueue({
+    // Held back by the rate limit: not kept open, so the next check that still sees it reports it
+    // once the limit allows, and a recovery sends no resolve for an incident never reported.
+    if (!enqueue({
       event,
       workspace_id: workspaceId ?? null,
       data: { incident_id: incidentId, occurred_at: iso(at), ...data },
-    });
+    })) return false;
+    open.set(key, { event, incidentId });
     return true;
   }
 

@@ -22,6 +22,7 @@ test("runtime upgrade waits for the saved-session refresh to release the browser
   const start = vm.runInNewContext(`(${startup.getText(file)})`, {
     startupAuthenticationRefresh,
     logger: {},
+    quitting: false,
     // The busy-host retry (tests/startup-runtime-busy.test.cjs) runs the step once here.
     whenRuntimeHostIdle: (_logger, _step, run) => run(),
     // A pending upgrade probes the browser, so startup waits for the refresh in full.

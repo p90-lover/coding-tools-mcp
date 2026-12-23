@@ -10,6 +10,7 @@ const test = require("node:test");
 const { createChatAgentTools, dialogText, displaySafe, parsePatch, patchTargets, processWindow, toolResult, windowsQuirk } = require("../electron/chat-agent-tools.cjs");
 
 const WINDOWS = process.platform === "win32";
+const COMMON_LOCAL_TOOLS = ["query_json", "parse_diagnostics", "show_in_chat", "open_plan"];
 const tool = (name) => ({ name, description: name, inputSchema: { type: "object" } });
 const CATALOG = {
   ok: true, workspace_id: "ws1", tool_profile: "core",
@@ -110,6 +111,32 @@ function post(url, body, headers = {}) {
     if (headers[":method"] !== "GET") request.end(payload); else request.end();
   });
 }
+
+test("file inspection tools are offered and restricted to the chat workspace", async () => {
+  const tree = tempTree();
+  const names = ["path_info", "file_sha256"];
+  const catalog = { ...CATALOG, tools: names.map(tool) };
+  const { tools, calls } = fixture({ root: tree.root, catalog });
+  try {
+    const client = await session(tools);
+    const listed = await post(client.url, { jsonrpc: "2.0", id: 1, method: "tools/list" }, client.auth);
+    for (const name of names) {
+      assert.ok(listed.body.result.tools.some((entry) => entry.name === name));
+      const call = (file) => post(client.url, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { path: file } } }, client.auth);
+      const good = await call("src/a.txt");
+      assert.equal(good.body.result.isError, false);
+      const dispatched = calls.filter((entry) => entry.body?.tool === name);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].body.arguments.path, "src/a.txt");
+      const denied = await call(path.join(tree.checkout, "outside.txt"));
+      assert.equal(denied.body.result.isError, true);
+      assert.equal(calls.filter((entry) => entry.body?.tool === name).length, 1);
+    }
+  } finally {
+    await tools.close();
+    tree.cleanup();
+  }
+});
 
 test("native preview leases expose only their own panel and expire without workspace tools", async () => {
   let stamp = 10_000;
@@ -360,6 +387,43 @@ const callTool = (url, auth, name, args = {}) =>
   post(url, { jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, auth).then((reply) => reply.body.result);
 const listed = (url, auth) => post(url, { jsonrpc: "2.0", id: nextId++, method: "tools/list" }, auth).then((reply) => reply.body.result.tools.map((entry) => entry.name));
 
+test("developer tools use the authenticated chat add-on, not a workspace or terminal", async (t) => {
+  let enabled = true;
+  const { tools, calls, asked, confirmations } = fixture({ enabled: () => enabled, previews: {} });
+  t.after(() => tools.close());
+  const { url, auth } = await session(tools);
+  const request = { jsonrpc: "2.0", id: nextId++, method: "tools/list" };
+  const catalog = (await post(url, request, auth)).body.result.tools;
+  for (const name of ["query_json", "parse_diagnostics"]) {
+    const def = catalog.find((tool) => tool.name === name);
+    assert.equal(def?.annotations.readOnlyHint, true);
+    assert.equal(def?.annotations.openWorldHint, false);
+  }
+  assert.ok(!catalog.some((tool) => tool.name === "exec_command"));
+  const query = { text: '{"scripts":{"test":"node --test"}}', pointer: "/scripts/test" };
+  const result = await callTool(url, auth, "query_json", query);
+  assert.equal(result.isError, false);
+  assert.equal(result.structuredContent.json, '"node --test"');
+  const diagnostics = await callTool(url, auth, "parse_diagnostics", { format: "typescript", text: "main.ts(1,2): error TS2322: Type mismatch." });
+  assert.deepEqual(diagnostics.structuredContent.diagnostics, [{ severity: "error", message: "Type mismatch.", file: "main.ts", line: 1, column: 2, code: "TS2322" }]);
+  const rejected = await callTool(url, auth, "query_json", { path: "package.json" });
+  assert.equal(rejected.structuredContent.error.code, "INVALID_ARGUMENTS");
+  assert.deepEqual(calls.map(({ endpoint }) => endpoint), ["/api/v1/tools/catalog?workspace_id=ws1"]);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(confirmations, []);
+
+  const preview = await tools.lease({ agent: "codex", workspaceId: "ws1", previewOnly: true,
+    expiresAt: Date.now() + 60_000, nativeScope: { runId: "run", nodeId: "node" } });
+  assert.ok(preview);
+  const [server] = preview.servers;
+  assert.ok(!(await listed(server.url, server.headers)).includes("query_json"));
+  assert.equal((await callTool(server.url, server.headers, "query_json", query)).isError, true);
+
+  enabled = false;
+  assert.ok(!(await listed(url, auth)).includes("parse_diagnostics"));
+  assert.equal((await callTool(url, auth, "query_json", query)).isError, true);
+});
+
 test("a command awaiting approval cannot run after its session ends or tools are disabled", async (t) => {
   for (const change of ["session ended", "tools disabled"]) await t.test(change, async () => {
     const tree = tempTree();
@@ -561,7 +625,7 @@ test("a chat agent's tool list leaves out routing, revision and consent fields a
   try {
     const { url, auth } = await session(tools, { agent: "codex" });
     const list = (await post(url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, auth)).body.result.tools;
-    assert.deepEqual(list.map((entry) => entry.name).filter((name) => name !== "show_in_chat" && name !== "open_plan"), ["read_file", "search_text"],
+    assert.deepEqual(list.map((entry) => entry.name), ["read_file", "search_text", ...COMMON_LOCAL_TOOLS],
       "grep_text runs search_text and tool_search names headless's catalog, so neither is listed");
     const read = list.find((entry) => entry.name === "read_file").inputSchema;
     assert.deepEqual(Object.keys(read.properties), ["path"]);
@@ -620,7 +684,7 @@ test("Claude Code is not offered the file, git and plan tools its own harness ha
   try {
     const claude = await session(tools, { agent: "claude-code" });
     const listed = (await post(claude.url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, claude.auth)).body.result.tools.map((entry) => entry.name);
-    assert.deepEqual(listed, ["view_image", "show_in_chat", "open_plan"], "read_file, apply_patch, git_status and update_plan are Claude Code's own");
+    assert.deepEqual(listed, ["view_image", ...COMMON_LOCAL_TOOLS], "read_file, apply_patch, git_status and update_plan are Claude Code's own");
     const init = await post(claude.url, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } }, claude.auth);
     assert.match(init.body.result.instructions, /use your own tools: Read, Grep, Glob, Edit, Write, and Bash for git/);
     assert.doesNotMatch(init.body.result.instructions, /read_file|search_text|apply_patch/, "it is not told about tools it is not shown");
@@ -630,7 +694,7 @@ test("Claude Code is not offered the file, git and plan tools its own harness ha
 
     const codex = await session(tools, { agent: "codex" });
     const codexListed = (await post(codex.url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, codex.auth)).body.result.tools.map((entry) => entry.name);
-    assert.deepEqual(codexListed, ["read_file", "apply_patch", "git_status", "view_image", "update_plan", "show_in_chat", "open_plan"], "other agents keep them");
+    assert.deepEqual(codexListed, ["read_file", "apply_patch", "git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS], "other agents keep them");
   } finally {
     tree.cleanup?.();
   }
@@ -647,7 +711,7 @@ test("a GPT session with unified-agent-tools is not offered read_file or apply_p
     assert.equal(lease.bind("ao-1"), true);
     const [{ url, headers }] = lease.servers;
     const auth = { authorization: headers.Authorization };
-    assert.deepEqual(await listed(url, auth), ["git_status", "view_image", "update_plan", "show_in_chat", "open_plan"],
+    assert.deepEqual(await listed(url, auth), ["git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS],
       "read_file and apply_patch are unified-agent-tools' Read and Edit");
     const init = await post(url, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } }, auth);
     assert.match(init.body.result.instructions, /use the unified-agent-tools tools for every file operation: Read, ReadMany, Grep/);
@@ -661,11 +725,11 @@ test("a GPT session with unified-agent-tools is not offered read_file or apply_p
     restored = fixture({ root: tree.root, statePath });
     await restored.tools.listen();
     const kept = (await restored.tools.renew("ao-1")).servers[0];
-    assert.deepEqual(await listed(kept.url, { authorization: kept.headers.Authorization }), ["git_status", "view_image", "update_plan", "show_in_chat", "open_plan"],
+    assert.deepEqual(await listed(kept.url, { authorization: kept.headers.Authorization }), ["git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS],
       "a resume after a restart keeps it");
     const switched = (await restored.tools.renew("ao-1", { unifiedFiles: false })).servers[0];
     assert.deepEqual(await listed(switched.url, { authorization: switched.headers.Authorization }),
-      ["read_file", "apply_patch", "git_status", "view_image", "update_plan", "show_in_chat", "open_plan"], "a resume without them gets the file tools back");
+      ["read_file", "apply_patch", "git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS], "a resume without them gets the file tools back");
   } finally { await restored?.tools.close(); await first.tools.close(); tree.cleanup(); }
 });
 
@@ -690,7 +754,7 @@ test("the MCP endpoint answers initialize, lists the agent tools and calls them 
 
     const reply = await post(url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, auth);
     assert.deepEqual(reply.body.result.tools.map((entry) => entry.name),
-      ["read_file", "apply_patch", "git_status", "view_image", "update_plan", "show_in_chat", "open_plan"],
+      ["read_file", "apply_patch", "git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS],
       "terminal and desktop tools are off by default (with them monitor and sleep; push_notification needs a notifier); request_permissions, the default cwd, task board, native Codex, history, operation store, sandbox and harness tools are never offered");
     assert.equal(Object.hasOwn(reply.body.result.tools[0], "outputSchema"), false);
     assert.deepEqual(reply.body.result.tools[0].annotations, { readOnlyHint: true });
@@ -951,6 +1015,27 @@ test("exec_command always starts in the worktree", async () => {
       assert.equal(refused.isError, true, JSON.stringify(args));
     }
     assert.equal(calls.length, before);
+  } finally { await tools.close(); tree.cleanup(); }
+});
+
+test("a null workdir does not send a command to another directory than the one the user approved", async () => {
+  const tree = tempTree();
+  const { tools, calls, confirmations } = fixture({ root: tree.root, terminal: () => true });
+  // Headless takes workdir over cwd whenever the key is present, null included (exec.rs:
+  // args.get("workdir").or_else(|| args.get("cwd")), then "." when it is not a string).
+  const headlessDirectory = (args) => {
+    const value = Object.hasOwn(args, "workdir") ? args.workdir : args.cwd;
+    return typeof value === "string" ? value : ".";
+  };
+  try {
+    const { url, auth } = await session(tools);
+    // A model with strict tool schemas sends null for an optional argument it does not use.
+    assert.equal((await callTool(url, auth, "exec_command", { cmd: "rmdir /s /q build", workdir: null, cwd: "src" })).isError, false);
+    assert.match(confirmations.at(-1).detail, /Directory: .*src/s, "the user was shown src");
+    assert.equal(headlessDirectory(calls.at(-1).body.arguments), "src", "and headless runs it in src");
+    assert.equal((await callTool(url, auth, "exec_command", { cmd: "dir", workdir: null, cwd: null })).isError, false);
+    assert.equal(headlessDirectory(calls.at(-1).body.arguments), ".");
+    assert.equal(calls.at(-1).body.arguments.workdir, ".", "neither given: the worktree root");
   } finally { await tools.close(); tree.cleanup(); }
 });
 
@@ -1275,6 +1360,19 @@ test("ended chats reap agent commands while ordinary credential release retains 
   });
 });
 
+test("the Terminal pane names the directory a command given by cwd started in", async () => {
+  const tree = tempTree();
+  const sandbox = fakeSandbox();
+  const { tools } = fixture({ root: tree.root, terminal: () => true, sandbox });
+  try {
+    const client = await session(tools, { approvalMode: "bypass-permissions" });
+    await callTool(client.url, client.auth, "exec_command", { cmd: "npm test", cwd: "src/deep", yield_time_ms: 0 });
+    assert.equal(sandbox.started[0].cwd, path.join(path.resolve(tree.root), "src", "deep"), "it ran in src/deep");
+    const [listing] = await tools.processes(["ao-1"], "ws1");
+    assert.equal(listing.commands[0].workdir, "src/deep", "and the pane says so");
+  } finally { await tools.close(); tree.cleanup(); }
+});
+
 test("sandbox commands are owned before yielding and survive credential renewal", async (t) => {
   for (const change of ["end", "renew", "renew then end"]) await t.test(change, async () => {
     const tree = tempTree();
@@ -1587,6 +1685,22 @@ test("open_plan updates one bound chat plan and only opens the pane on request",
     assert.equal(calls.filter(c => c.endpoint === "/api/v1/tools/call").length, 0);
     assert.equal(confirmations.length, 0);
     assert.ok(other.lease, "another chat can be open without inheriting the plan");
+  } finally { await tools.close(); }
+});
+
+test("a resumed session keeps the plan its chat shows", async () => {
+  const { tools } = fixture();
+  try {
+    const owner = await session(tools, { id: "plan-resume" });
+    const input = { goal: "Keep the plan", done_when: "The Plan pane still shows it after a resume", steps: [{ title: "Resume", status: "in_progress" }] };
+    assert.equal((await callTool(owner.url, owner.auth, "open_plan", input)).isError, false);
+    const plan = async () => (await tools.processes(["plan-resume"], "ws1"))[0]?.livePlan;
+    assert.equal((await plan())?.goal, input.goal);
+    // AO's daemon restarted: the chat is resumed with a fresh credential (renew), as bind() keeps it too.
+    const [{ url, headers }] = (await tools.renew("plan-resume")).servers;
+    assert.equal((await plan())?.goal, input.goal, "the plan survives the resume");
+    assert.equal((await post(url, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: headers.Authorization })).status, 200);
+    assert.equal((await plan())?.goal, input.goal, "and the old credential's retirement");
   } finally { await tools.close(); }
 });
 
@@ -2690,7 +2804,7 @@ test("desktop tools are hidden and refused unless the user opts in, and every sc
     assert.match((await callTool(before.url, before.auth, "capture_screenshot")).content[0].text, /Unknown tool/,
       "a session started without the desktop group does not gain it");
     const opted = await session(tools, { id: "ao-2" });
-    assert.deepEqual((await listed(opted.url, opted.auth)).filter((name) => !["read_file", "apply_patch", "git_status", "view_image", "update_plan", "show_in_chat", "open_plan"].includes(name)),
+    assert.deepEqual((await listed(opted.url, opted.auth)).filter((name) => !["read_file", "apply_patch", "git_status", "view_image", "update_plan", ...COMMON_LOCAL_TOOLS].includes(name)),
       ["capture_screenshot", "list_windows", "computer_snapshot", "computer_action", "vision_status", "capture_process"]);
     const init = await post(opted.url, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, opted.auth);
     assert.match(init.body.result.instructions, /each call is reviewed before it runs/);
@@ -3039,14 +3153,18 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     controlled: () => controlled,
     appName: (app) => windows.find((item) => item.app === app)?.appName ?? app,
     appAllowed: (app, workspaceId, session) => allowed.has(`${workspaceId}:${session}:${app}`),
-    askApp: async (request) => { allowed.add(`${request.workspaceId}:${request.aoSession}:${request.target.app}`); return { allowed: true }; },
+    askApp: async (request) => {
+      if (request.aoSession === "ao-denied") return { allowed: false };
+      allowed.add(`${request.workspaceId}:${request.aoSession}:${request.target.app}`);
+      return { allowed: true };
+    },
     start: async ({ target }) => { controlled = target; return { state: "active", session_id: "lease-1" }; },
     activity: () => () => undefined,
   };
   const reviewed = [];
   let review = false;
   const catalog = { ...CATALOG, tools: [...CATALOG.tools,
-    ...["computer_list_windows", "computer_select_window", "computer_find_control", "computer_wait", "computer_sequence"].map(tool)] };
+    ...["computer_list_windows", "computer_select_window", "computer_list_controls", "computer_find_control", "computer_wait", "computer_sequence"].map(tool)] };
   const { tools, calls, confirmations } = fixture({ root: tree.root, desktop: () => true, computerControl, catalog, reviewComputerSteps: () => review,
     blockedCommand: (text) => /format c:/i.test(text),
     reviewCall: async (input) => { reviewed.push(input.tool); return { action: "ask", reason: "unsure" }; }, confirm: async () => true });
@@ -3058,9 +3176,15 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     assert.equal((await callTool(chat.url, chat.auth, "computer_list_windows", {})).isError, false);
     assert.equal((await callTool(chat.url, chat.auth, "computer_select_window", { window_id: 7, pid: 70 })).isError, false);
     assert.deepEqual(reviewed, [], "listing the windows and asking for one: the app's card is the person's answer");
-    for (const name of ["computer_snapshot", "computer_action", "computer_sequence", "computer_find_control", "computer_wait"]) {
-      assert.equal((await callTool(chat.url, chat.auth, name, { session_id: "lease-1" })).isError, false, name);
+    for (const name of ["computer_snapshot", "computer_action", "computer_sequence", "computer_find_control", "computer_list_controls", "computer_wait"]) {
+      const args = { session_id: "lease-1" };
+      if (name === "computer_wait") Object.assign(args, { selector: { name: "Progress" }, condition: "hidden" });
+      if (name === "computer_list_controls") Object.assign(args, { selector: { role: "Button" }, limit: 4 });
+      assert.equal((await callTool(chat.url, chat.auth, name, args)).isError, false, name);
       assert.equal(calls.at(-1).body.tool, name, `${name} ran`);
+      if (name === "computer_wait" || name === "computer_list_controls") {
+        for (const key of Object.keys(args)) assert.deepEqual(calls.at(-1).body.arguments[key], args[key], `${name}: ${key}`);
+      }
     }
     assert.deepEqual(reviewed, [], "no step in the allowed app was reviewed");
     assert.equal(confirmations.length, 0, "and nothing waited for the person");
@@ -3080,10 +3204,16 @@ test("as in Codex, the yes for an app covers its steps: no review per step there
     await callTool(other.url, other.auth, "computer_action", { session_id: "lease-1" });
     assert.deepEqual(reviewed.slice(2), ["computer_action"]);
 
+    const denied = await session(tools, { agent: "codex", id: "ao-denied" });
+    const before = calls.filter(({ body }) => body?.tool === "computer_list_controls").length;
+    assert.equal((await callTool(denied.url, denied.auth, "computer_list_controls", { session_id: "lease-1" })).isError, true);
+    assert.equal(calls.filter(({ body }) => body?.tool === "computer_list_controls").length, before, "another chat's grant does not expose controls");
+    assert.equal(reviewed.at(-1), "computer_list_controls");
+
     // Review each step: every step goes to the reviewer again, even in the allowed app.
     review = true;
-    await callTool(chat.url, chat.auth, "computer_action", { session_id: "lease-1" });
-    assert.deepEqual(reviewed.slice(3), ["computer_action"]);
+    await callTool(chat.url, chat.auth, "computer_list_controls", { session_id: "lease-1" });
+    assert.deepEqual(reviewed.slice(4), ["computer_list_controls"]);
     assert.equal(tools.computerStepAllowed({ workspaceId: "ws1", session: "ao-1", tool: "computer_select_window" }), null);
   } finally { await tools.close(); tree.cleanup(); }
 });
@@ -3382,6 +3512,17 @@ test("every character in a confirmation is visible: bidi, zero-width and control
     assert.ok(confirmations[0].detail.includes("type notes\\u{202E}txt.exe\\u{200B}"));
     assert.ok(!/[‮​]/.test(confirmations[0].detail));
   } finally { await tools.close(); tree.cleanup(); }
+});
+
+test("letters and marks that draw nothing (Hangul fillers, variation selectors) are escaped too", () => {
+  // Default_Ignorable_Code_Point characters outside Cf: a Hangul filler is a letter (Lo) that draws
+  // as blank space, a variation selector or the grapheme joiner a mark (Mn) that draws nothing at
+  // all, so "cat secret\u{FE0F}.txt" read as "cat secret.txt".
+  for (const char of ["\u3164", "\uFFA0", "\u115F", "\u1160", "\uFE0F", "\uFE00", "\u034F", "\u{E0100}"]) {
+    const escape = `\\u{${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}}`;
+    assert.equal(displaySafe(`cat secret${char}.txt`), `cat secret${escape}.txt`, escape);
+  }
+  assert.equal(displaySafe("e\u0301"), "e\u0301", "a mark that draws something still sits on its letter");
 });
 
 test("a combining mark is drawn only on a character drawn as itself", () => {

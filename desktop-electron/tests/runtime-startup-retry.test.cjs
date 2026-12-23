@@ -165,6 +165,7 @@ test("main's startup, failed by Cloudflare's check at launch, brings the bridge 
   const state = { coreSetupComplete: true, codexRoute: true, browserInteractionMode: "automatic" };
   const logger = silentLogger();
   const startManagedRuntime = loadStartManagedRuntime({
+    quitting: false,
     runtimeHost: {
       managedRuntimeUpgradeRequired: () => world.bridge !== "6.1.17",
       upgradeManagedRuntime: async () => {

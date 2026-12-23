@@ -33,7 +33,7 @@ test("every tool the app serves is covered by Approve for me as it is added; onl
   // A command, typed input, every screen observation and every control action stay reviewed.
   for (const name of ["exec_command", "write_stdin", "capture_screenshot", "capture_window", "capture_process", "list_windows",
     "list_displays", "computer_list_windows", "computer_snapshot", "computer_action", "computer_sequence",
-    "computer_select_window", "computer_find_control", "computer_wait"]) {
+    "computer_select_window", "computer_list_controls", "computer_find_control", "computer_wait"]) {
     assert.equal(routineAppTool(`mcp__coding-tools__${name}`), null, `${name} is reviewed, not routine`);
   }
   assert.ok(SUBAGENT_TOOLS.size >= 8 && PREVIEW_TOOLS.size >= 10, "the groups are the real ones");

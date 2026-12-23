@@ -410,3 +410,42 @@ test("the HTML safety floor still removes handlers and unsafe URLs while keeping
   assert.ok(html.includes('src="data:image/png;base64,AA"'));
   assert.ok(html.includes('<p>Hello</p>'));
 });
+
+test("parseMessage reports an attachment's size in bytes, not decoded characters", async () => {
+  const pdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0xff, 0xfe, 0x00, 0x80, 0xc3, 0xe2, 0x82]);
+  const text = Buffer.from("日本語のメモ", "utf8");
+  const raw = ["From: a@example.test", 'Content-Type: multipart/mixed; boundary="m"', "", "--m",
+    "Content-Type: text/plain", "", "body", "--m",
+    "Content-Type: application/pdf", 'Content-Disposition: attachment; filename="a.pdf"', "Content-Transfer-Encoding: base64", "", pdf.toString("base64"), "--m",
+    "Content-Type: text/plain; charset=utf-8", 'Content-Disposition: attachment; filename="memo.txt"', "Content-Transfer-Encoding: base64", "", text.toString("base64"), "--m--"].join("\r\n");
+  const parsed = await parseMessage(raw);
+  assert.deepEqual(parsed.attachments.map(a => a.size), [pdf.length, text.length]);
+});
+
+test("parseMessage decodes non-ASCII attachment filenames (RFC 2231 and encoded words)", async () => {
+  const part = disposition => ["Content-Type: application/pdf", `Content-Disposition: ${disposition}`, "Content-Transfer-Encoding: base64", "", "JVBERg=="].join("\r\n");
+  const raw = ["From: a@example.test", 'Content-Type: multipart/mixed; boundary="m"', "", "--m", "Content-Type: text/plain", "", "body",
+    "--m", part("attachment; filename*=UTF-8''%E6%97%A5%E6%9C%AC.pdf"),
+    "--m", part('attachment; filename="=?UTF-8?B?5pel5pys?=.pdf"'),
+    "--m", part("attachment;\r\n filename*0*=UTF-8''caf%C3%A9-;\r\n filename*1=report.pdf"),
+    "--m", part('attachment; filename="plain name.pdf"'),
+    "--m--"].join("\r\n");
+  const parsed = await parseMessage(raw);
+  assert.deepEqual(parsed.attachments.map(a => a.filename), ["日本.pdf", "日本.pdf", "café-report.pdf", "plain name.pdf"]);
+});
+
+test("parseMessage keeps the whole body of a multipart part that has no headers", async () => {
+  const raw = ["From: a@example.test", 'Content-Type: multipart/mixed; boundary="m"', "", "--m", "",
+    "First paragraph.", "", "Second paragraph.", "--m--"].join("\r\n");
+  const parsed = await parseMessage(raw);
+  assert.match(parsed.text, /^First paragraph\.\r\n\r\nSecond paragraph\./);
+});
+
+test("a character split across adjacent encoded words of one charset is decoded whole", async () => {
+  const { decodeHeaderWords } = require("../electron/email-mime.cjs");
+  // Some mailers cut a long subject into encoded words at a byte count, through a UTF-8 character.
+  assert.equal(decodeHeaderWords("=?UTF-8?B?5pel5g==?= =?UTF-8?B?nKzoqp4=?="), "日本語");
+  assert.equal(decodeHeaderWords("=?utf-8?Q?=E6=97=A5=E6?=\r\n =?utf-8?Q?=9C=AC=E8=AA=9E?= report"), "日本語 report");
+  // Different charsets stay separate words.
+  assert.equal(decodeHeaderWords("=?UTF-8?Q?caf=C3=A9?= =?ISO-8859-1?Q?caf=E9?="), "cafécafé");
+});

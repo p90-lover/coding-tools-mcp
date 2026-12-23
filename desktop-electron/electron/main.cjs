@@ -26,7 +26,7 @@ const { codexThreadStats } = require("./codex-thread-stats.cjs");
 const { watchCodexModelCache } = require("./codex-model-cache.cjs");
 const { createThreadAccounts, isThreadId } = require("./codex-thread-accounts.cjs");
 const { createConversationActions } = require("./chatgpt-conversation-actions.cjs");
-const { cpaAccountOf, createChatGptDesktopHost, proxyRouteFromEnvironment } = require("./chatgpt-desktop.cjs");
+const { createChatGptDesktopHost, proxyRouteFromEnvironment } = require("./chatgpt-desktop.cjs");
 const { cleanUserAgent } = require("./browser-url.cjs");
 const { mergeGptBrowserAccounts } = require("./gpt-browser-merge.cjs");
 const { createBrowserAccounts, signedInFromCookies, takesNewSessions, FIRST_ACCOUNT_ID: FIRST_BROWSER_ACCOUNT_ID } = require("./browser-accounts.cjs");
@@ -721,6 +721,9 @@ function startBridgeWatchdog(logger, stateStore) {
       }
       bridgeWatchdogMisses = 0;
       logger.warn("runtime.watchdog_restart", miss);
+      // Its checks took seconds: a quit that began meanwhile has stopped the runtime, and starting it
+      // now would leave a detached bridge running after the app.
+      if (quitting || shutdownInProgress) return;
       const result = await runtimeSupervisor.startIfConfigured();
       const waiting = BRIDGE_WATCHDOG_WAITING_STATUSES.has(result?.status);
       if (waiting) {
@@ -763,7 +766,10 @@ async function refreshPart(part, logger) {
     }
   };
   const actions = {
-    bridge: () => runtimeSupervisor.restartDaemonOnly(),
+    bridge: () => {
+      if (quitting || shutdownInProgress) throw new Error("Launcher shutdown is already in progress");
+      return runtimeSupervisor.restartDaemonOnly();
+    },
     mcp: () => {
       if (quitting || shutdownInProgress) throw new Error("Launcher shutdown is already in progress");
       const operation = runtimeHost?.currentOperation();
@@ -773,7 +779,7 @@ async function refreshPart(part, logger) {
     // A daemon restart ends the SSH hosts page's terminal: it is closed first, while AO answers.
     "agent-orchestrator": async () => { await sshConnectionsService?.closeAll("ao_restart"); await agentOrchestratorUpstream?.stop(); return agentOrchestratorUpstream?.start(); },
     cpa: () => externalServicesController.restart("cpa"),
-    headless: async () => { await headlessHost?.shutdown("part-refresh"); return headlessHost?.ensureStarted(); },
+    headless: () => headlessHost?.restart("part-refresh"),
     // Reload the whole backend tier from the active bundle; the core keeps running.
     backend: () => backendControl.restart("part-refresh"),
   };
@@ -794,6 +800,9 @@ async function refreshPart(part, logger) {
 
 const AUTHENTICATION_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000];
 const STARTUP_AUTH_WAIT_MS = 20_000;
+// How long a quit waits for the runtime's startup to settle; the runtime's shutdown then stops
+// whatever it started (requestQuit).
+const QUIT_STARTUP_WAIT_MS = 30_000;
 const PROXY_STARTUP_WAIT_MS = 10_000;
 /**
  * Resolves once the proxy in HTTPS_PROXY/HTTP_PROXY accepts a connection, or after `timeoutMs`
@@ -1187,9 +1196,12 @@ function startManagedRuntime({ logger, stateStore, startupAuthenticationRefresh 
     // Otherwise a slow sign-in or proxy must not hold the Codex bridge down: start it after a bounded wait.
     if (runtimeHost.managedRuntimeUpgradeRequired()) await startupAuthenticationRefresh;
     else await Promise.race([startupAuthenticationRefresh, delay(STARTUP_AUTH_WAIT_MS)]);
+    // A quit begun meanwhile is not raced: nothing more starts (requestQuit waits a bounded time).
+    if (quitting) return { status: "cancelled", reason: "quitting" };
     // The upgrade refuses to run while any operation is active, even when none is needed (seen
     // live: a sign-in's route check made every such launch fail until the watchdog restarted it).
     const upgrade = await whenRuntimeHostIdle(logger, "upgrade", () => runtimeHost.upgradeManagedRuntime());
+    if (quitting) return { status: "cancelled", reason: "quitting" };
     if (upgrade.updated) {
       const state = stateStore.update({
         coreSetupComplete: true,
@@ -1235,7 +1247,9 @@ function startManagedRuntime({ logger, stateStore, startupAuthenticationRefresh 
       await connectCodexBridgeAfterAuthentication({ logger, stateStore, reason: "startup" });
     }
     // That route check (or a sign-in's) may still be finishing; see whenRuntimeHostIdle.
-    const runtime = await whenRuntimeHostIdle(logger, "start", () => runtimeSupervisor.startIfConfigured());
+    if (quitting) return { status: "cancelled", reason: "quitting" };
+    const runtime = await whenRuntimeHostIdle(logger, "start", () => (quitting
+      ? { status: "cancelled", reason: "quitting" } : runtimeSupervisor.startIfConfigured()));
     // "degraded" means the bridge is up and only the MCP tunnel is still being retried.
     if (runtime.status !== "ready" && runtime.status !== "degraded") return runtime;
     const browser = await startupAuthenticationRefresh;
@@ -1692,42 +1706,6 @@ async function assignBrowserAccountProxies({ logger }) {
     assigned += 1;
   }
   return { ...browserAccountsStatus(), assigned };
-}
-
-// Every Codex OAuth sign-in in CPA gets a Browser-tab account named after it
-// (browser-accounts.cjs importOauthAccounts), at startup and every 5 minutes. Read off the main
-// thread, and a file whose size and time are unchanged is not read again: synchronous reads of
-// every CPA auth file stalled the app for seconds on a busy hard disk (chatgpt-desktop.cjs).
-const CPA_BROWSER_ACCOUNT_SYNC_MS = 5 * 60_000;
-const cpaBrowserAccountFiles = new Map(); // file -> { size, mtimeMs, account }
-async function syncBrowserAccountsFromCpa(logger) {
-  const directory = await readCpaAuthDirectory();
-  let names;
-  try { names = await fs.promises.readdir(directory); } catch { return []; }
-  const files = names.filter((name) => /\.json$/i.test(name)).map((name) => [name, path.join(directory, name)]);
-  const accounts = [];
-  for (const [name, file] of files) {
-    let stat;
-    try { stat = await fs.promises.stat(file); } catch { continue; }
-    let known = cpaBrowserAccountFiles.get(file);
-    if (!known || known.size !== stat.size || known.mtimeMs !== stat.mtimeMs) {
-      let raw = null;
-      try { raw = JSON.parse(await fs.promises.readFile(file, "utf8")); } catch { /* being written */ }
-      known = { size: stat.size, mtimeMs: stat.mtimeMs, account: cpaAccountOf(file, name, raw) };
-      cpaBrowserAccountFiles.set(file, known);
-    }
-    if (known.account?.email) accounts.push(known.account);
-  }
-  const present = new Set(files.map(([, file]) => file));
-  for (const file of cpaBrowserAccountFiles.keys()) if (!present.has(file)) cpaBrowserAccountFiles.delete(file);
-  accounts.sort((a, b) => a.email.localeCompare(b.email));
-  const added = browserAccounts.importOauthAccounts(accounts);
-  if (added.length) {
-    logger.info("browser_accounts.imported_from_cpa", { count: added.length });
-    publishBrowserAccounts();
-    void refreshBrowserAccountSignIns(logger);
-  }
-  return added;
 }
 
 function addBrowserAccount(context) {
@@ -2743,7 +2721,8 @@ function registerIpc({ logger, stateStore }) {
       throw new Error("Choose an absolute folder path");
     }
     const resolved = path.resolve(folder);
-    if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) throw new Error("This folder no longer exists");
+    // Off the main thread: on an offline share or a spun-down disk a sync stat froze every window.
+    if (!(await fs.promises.stat(resolved).catch(() => null))?.isDirectory()) throw new Error("This folder no longer exists");
     const failure = await shell.openPath(resolved);
     if (failure) throw new Error(failure);
     return true;
@@ -2769,7 +2748,7 @@ function registerIpc({ logger, stateStore }) {
     assertFocusedMainWindow(event, false);
     if (typeof file !== "string" || file.length > 4096 || !path.isAbsolute(file)) throw new Error("Choose an absolute file path");
     const resolved = path.resolve(file);
-    if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isFile()) throw new Error("This file no longer exists");
+    if (!(await fs.promises.stat(resolved).catch(() => null))?.isFile()) throw new Error("This file no longer exists");
     shell.showItemInFolder(resolved);
     return true;
   });
@@ -3616,6 +3595,10 @@ function registerIpc({ logger, stateStore }) {
         automaticMcpAttempt = null;
         send("launcher:state-changed", state);
         startCatalogVerificationMonitor({ logger, stateStore });
+      }
+      if (accountId) {
+        const recorded = await browserAccounts.recordConnector(accountId, { bound: true });
+        if (recorded) publishBrowserAccounts();
       }
       publishOperation({ name: "mcp-connector-create", status: "completed", message: result.created ? "ChatGPT connector created" : "ChatGPT connector already exists" });
       return result;
@@ -4532,7 +4515,12 @@ async function requestQuit({ keepBridge = false, relaunch = false } = {}) {
       if (decision.response !== 1) throw new Error(`Wait for ${browserOperation} to finish before quitting Coding Tools`);
     }
     quitting = true;
-    await Promise.allSettled([runtimeStartupInFlight, codexBridgeConnectInFlight].filter(Boolean));
+    // A startup stops at its next step once quitting is set; one stuck in a step (an upgrade waiting
+    // on the browser's sign-in, a minutes-long idle wait) does not hold the quit past this.
+    await Promise.race([
+      Promise.allSettled([runtimeStartupInFlight, codexBridgeConnectInFlight].filter(Boolean)),
+      delay(QUIT_STARTUP_WAIT_MS),
+    ]);
     // A goal, /schedule, wake-up, /loop, deleted message, archive, browser-account or settings change
     // still being saved (off the main thread) lands before the app goes; a disk that hangs holds the
     // quit 5 s at most, and each file keeps the change before.
@@ -5021,7 +5009,8 @@ async function start() {
   await codexCli.load();
   const nativeGuardianReview = createGuardianReview({
     stateDir: path.join(app.getPath("userData"), "tools", "guardian-review"),
-    authFile: path.join(app.getPath("home"), ".codex", "auth.json"),
+    // The Codex home the app gives its agents (CODEX_HOME): a DEV profile has its own.
+    authFile: path.join(LAUNCHER_PROFILE.codexHome, "auth.json"),
     executable: codexCli.executable,
   });
   // Its long-lived Codex servers and their private profiles go with the app.
@@ -6092,11 +6081,8 @@ async function start() {
   await routeBrowserAccountPartition(browserAccounts.activePartition(), logger);
   browserHost = createBrowserHostForAccount(browserAccounts.activeId());
   void refreshBrowserAccountSignIns(logger);
-  const syncCpaAccounts = () => void syncBrowserAccountsFromCpa(logger).catch((error) => logger.warn("browser_accounts.cpa_sync_failed", {
-    message: error instanceof Error ? error.message : String(error),
-  }));
-  syncCpaAccounts();
-  setInterval(syncCpaAccounts, CPA_BROWSER_ACCOUNT_SYNC_MS).unref();
+  // CPA's Codex sign-ins are not turned into Browser-tab accounts: the user adds the accounts they
+  // want themselves (asked for on 2026-11-01).
   setProviderBrowserHost(() => browserHost);
   registerIpc({ logger, stateStore });
   const trayAvailable = createTray(logger, stateStore.read().language);

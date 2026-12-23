@@ -36,7 +36,7 @@ const GUIDES = Object.freeze({
 2. computer_select_window {window_id, pid}: the person is asked in the chat to allow the app. The call returns only once they answered: wait for it, and do nothing else meanwhile. Its result says what they decided ("permission") and gives the session_id. A refusal (APPROVAL_DECLINED) is final: tell the person, and don't ask again or work around it.
 3. Observe: computer_action {session_id, request_id, method: "get_window_state", params: {include_text: true}}. You get the window's accessibility tree, where every element has an index, and a screenshot with its id.
 4. Act on elements by index, not by pixels: click {element_index}, set_value {element_index, value}, perform_secondary_action {element_index, action}. Use x/y only where no element exists; see topic "locate".
-5. Check every step: read get_window_state again and confirm the change before the next step. An accepted input doesn't prove the app did what you meant.
+5. Check every step. For an expected dialog or progress indicator, computer_wait {session_id, selector, condition: "visible" | "hidden"} waits for it to appear or disappear. Otherwise read get_window_state again. An accepted input doesn't prove the app did what you meant.
 6. computer_stop once the task is done.
 
 Rules:
@@ -68,7 +68,7 @@ computer_snapshot and computer_find_control also work on windows the Codex engin
 
   locate: `# Finding what to click, fastest first
 1. Accessibility index. get_window_state {include_text: true} lists elements with their role, name, value and index. Search that text for the label you need ("Save", "Search", "Name"), then click or set_value by element_index. This is exact, ignores DPI and scaling, and needs no image.
-2. UI Automation search. computer_find_control {session_id, selector: {name, role, automation_id, contains}} finds exactly one visible, enabled control. It refuses ambiguous matches: add role or automation_id.
+2. UI Automation search. computer_find_control {session_id, selector: {name, role, automation_id, contains}} finds exactly one visible, enabled control. If ambiguous, use computer_list_controls {session_id, selector, limit} to compare names, roles, IDs and enabled state without capturing pixels. If scan_truncated is true, the list is incomplete; refine the application view before relying on uniqueness or absence. These rows are not Codex element indexes.
 3. Vision, for what has no element (canvas, games, custom-drawn controls, images):
    - Take get_window_state {include_screenshot: true}.
    - Find the target in that image, and click its centre with {x, y, screenshotId}, in that image's pixels.
@@ -118,6 +118,9 @@ const APP_GUIDES = Object.freeze({
   "systemsettings": "Settings: each page's options are named elements, and the search box finds a setting by name. Don't change security, privacy, account or network settings unless the person asked for that exact change.",
 });
 
+/** What's built in about an app: only APP_GUIDES' own entries ("constructor" is a program name too). */
+const builtIn = (key) => (Object.hasOwn(APP_GUIDES, key) ? APP_GUIDES[key] : null);
+
 /** "C:\\...\\Chrome.EXE", "chrome.exe" or "Chrome" -> "chrome"; null when it can't be a program name. */
 function appKey(app) {
   const base = path.win32.basename(String(app ?? "").trim()).toLowerCase().replace(/\.exe$/, "");
@@ -139,7 +142,9 @@ function createComputerGuides({ notesDir = null, logger = null } = {}) {
       try {
         const buffer = Buffer.alloc(Math.min(stat.size, MAX_NOTES_BYTES));
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        const text = buffer.subarray(0, bytesRead).toString("utf8").trim();
+        // Cut at 16 KB, the last character may be incomplete: decoded as a stream, it is left out
+        // rather than shown as U+FFFD.
+        const text = new TextDecoder().decode(buffer.subarray(0, bytesRead), { stream: stat.size > MAX_NOTES_BYTES }).trim();
         return text ? `${text}${stat.size > MAX_NOTES_BYTES ? "\n(cut at 16 KB)" : ""}` : null;
       } finally { await handle.close(); }
     } catch (error) {
@@ -166,10 +171,10 @@ function createComputerGuides({ notesDir = null, logger = null } = {}) {
       const topicNotes = await notes(topic);
       if (topicNotes) parts.push(`## The person's notes on ${topic}\n${topicNotes}`);
       if (key) {
-        if (APP_GUIDES[key]) parts.push(`## ${key}\n${APP_GUIDES[key]}`);
+        if (builtIn(key)) parts.push(`## ${key}\n${builtIn(key)}`);
         const appNotes = await notes(key);
         if (appNotes) parts.push(`## The person's notes on ${key}\n${appNotes}`);
-        if (!APP_GUIDES[key] && !appNotes) parts.push(`## ${key}\nNothing specific is known about this app: follow topic "locate".`);
+        if (!builtIn(key) && !appNotes) parts.push(`## ${key}\nNothing specific is known about this app: follow topic "locate".`);
       }
       const own = await listed();
       parts.push(`Other topics: ${TOPICS.filter((name) => name !== topic).join(", ")}.`
@@ -180,7 +185,7 @@ function createComputerGuides({ notesDir = null, logger = null } = {}) {
     /** A few lines about `app` for computer_select_window's result, so the model starts informed. */
     async brief(app) {
       const key = appKey(app);
-      const known = key ? APP_GUIDES[key] ?? null : null;
+      const known = key ? builtIn(key) : null;
       const own = key ? await notes(key) : null;
       return [known, own ? `The person's notes on ${key}: ${own.length > 1200 ? `${own.slice(0, 1200)}…` : own}` : null,
         `Next: get_window_state {include_text: true}, then act by element_index. computer_guide${key ? ` {app: "${key}"}` : ""} has every method's parameters and how to find a control.`]

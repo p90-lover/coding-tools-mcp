@@ -2,13 +2,14 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::tools::workspace::{tool_ok, Workspace, WorkspaceError};
+use crate::tools::workspace::{tool_ok, ResolvedPath, Workspace, WorkspaceError};
 
 /// Default per-file cap for `search_text`. Files are scanned line by line, so this only keeps
 /// multi-GB assets out of a search; large logs and generated sources are searched.
@@ -30,6 +31,126 @@ const MAX_LINE_COUNT_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_error(_: std::io::Error) -> WorkspaceError {
     WorkspaceError::not_found("File could not be read")
+}
+
+const MAX_FILE_HASH_BYTES: u64 = 32 * 1024 * 1024;
+
+fn inspection_path(ws: &Workspace, args: &Value) -> Result<ResolvedPath, WorkspaceError> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| WorkspaceError::invalid_argument("path is required"))?;
+    ws.resolve_existing(path)
+}
+
+pub fn path_info(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError> {
+    let resolved = inspection_path(ws, args)?;
+    let metadata = fs::symlink_metadata(&resolved.path).map_err(read_error)?;
+    let (kind, size) = if metadata.is_file() {
+        ("file", Some(metadata.len()))
+    } else if metadata.is_dir() {
+        ("directory", None)
+    } else {
+        return Err(WorkspaceError::invalid_argument(
+            "Expected a regular file or directory",
+        ));
+    };
+    inspection_still_scoped(ws, &resolved)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|time| u64::try_from(time.as_millis()).ok());
+    Ok(tool_ok(json!({
+        "path": resolved.display,
+        "kind": kind,
+        "size_bytes": size,
+        "modified_unix_ms": modified
+    })))
+}
+
+fn inspection_still_scoped(ws: &Workspace, resolved: &ResolvedPath) -> Result<(), WorkspaceError> {
+    if ws.resolve_existing(&resolved.display)?.path == resolved.path {
+        Ok(())
+    } else {
+        Err(file_changed())
+    }
+}
+
+fn file_changed() -> WorkspaceError {
+    WorkspaceError::Tool {
+        code: "FILE_CHANGED",
+        message: "Path changed during inspection; retry after it is stable".into(),
+        category: "concurrency",
+        retryable: true,
+    }
+}
+
+fn file_hash_too_large() -> WorkspaceError {
+    WorkspaceError::Tool {
+        code: "FILE_TOO_LARGE",
+        message: "File exceeds the 32 MiB SHA-256 limit".into(),
+        category: "validation",
+        retryable: false,
+    }
+}
+
+fn check_hash_input(metadata: &fs::Metadata) -> Result<(), WorkspaceError> {
+    if !metadata.is_file() {
+        Err(WorkspaceError::invalid_argument("Expected a regular file"))
+    } else if metadata.len() > MAX_FILE_HASH_BYTES {
+        Err(file_hash_too_large())
+    } else {
+        Ok(())
+    }
+}
+
+fn hash_stream(input: impl Read, limit: u64) -> Result<(u64, String), WorkspaceError> {
+    let mut input = input.take(limit + 1);
+    let mut digest = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let mut size = 0;
+    loop {
+        let count = input.read(&mut buf).map_err(read_error)?;
+        if count == 0 {
+            return Ok((size, format!("{:x}", digest.finalize())));
+        }
+        size += count as u64;
+        if size > limit {
+            return Err(file_hash_too_large());
+        }
+        digest.update(&buf[..count]);
+    }
+}
+
+pub fn file_sha256(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError> {
+    let resolved = inspection_path(ws, args)?;
+    check_hash_input(&fs::symlink_metadata(&resolved.path).map_err(read_error)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(&resolved.path).map_err(read_error)?;
+    ws.verify_opened(&file, &resolved.path)?;
+    inspection_still_scoped(ws, &resolved)?;
+    let before = file.metadata().map_err(read_error)?;
+    check_hash_input(&before)?;
+    let (size, digest) = hash_stream(&file, MAX_FILE_HASH_BYTES)?;
+    let after = file.metadata().map_err(read_error)?;
+    if size != before.len()
+        || size != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(file_changed());
+    }
+    inspection_still_scoped(ws, &resolved)?;
+    Ok(tool_ok(
+        json!({"path": resolved.display, "size_bytes": size, "sha256": digest}),
+    ))
 }
 
 /// One page of text taken from a reader positioned at the start of the content.
@@ -1288,6 +1409,75 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::io::{self, Cursor};
+
+    #[test]
+    fn file_inspection_reports_metadata_and_a_verified_digest() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("data.bin"), b"abc").unwrap();
+        let workspace = Workspace::new(root.path().to_path_buf()).unwrap();
+        let args = json!({"path": "data.bin"});
+        let info = path_info(&workspace, &args).unwrap();
+        assert_eq!(info["path"], "data.bin");
+        assert_eq!(info["kind"], "file");
+        assert_eq!(info["size_bytes"], 3);
+        assert!(info["modified_unix_ms"].as_u64().is_some());
+        assert!(info.get("content").is_none());
+        let digest = file_sha256(&workspace, &args).unwrap();
+        assert_eq!(digest["size_bytes"], 3);
+        assert_eq!(
+            digest["sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(digest.get("content").is_none());
+        let dir = json!({"path": "."});
+        let info = path_info(&workspace, &dir).unwrap();
+        assert_eq!(info["kind"], "directory");
+        assert!(info["size_bytes"].is_null());
+        assert!(file_sha256(&workspace, &dir).is_err());
+    }
+
+    #[test]
+    fn file_inspection_denies_external_paths_and_oversized_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside.bin");
+        let inside = root.path().join("project");
+        fs::create_dir(&inside).unwrap();
+        fs::write(&outside, b"not in workspace").unwrap();
+        let workspace = Workspace::new(inside.clone()).unwrap();
+        for path in [
+            outside.to_string_lossy().as_ref(),
+            "../outside.bin",
+            "",
+            "missing",
+        ] {
+            let args = json!({"path": path});
+            assert!(path_info(&workspace, &args).is_err(), "{path}");
+            assert!(file_sha256(&workspace, &args).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, inside.join("escape")).unwrap();
+            let args = json!({"path": "escape"});
+            assert!(path_info(&workspace, &args).is_err());
+            assert!(file_sha256(&workspace, &args).is_err());
+        }
+        File::create(inside.join("large"))
+            .unwrap()
+            .set_len(MAX_FILE_HASH_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            file_sha256(&workspace, &json!({"path": "large"}))
+                .unwrap_err()
+                .code(),
+            "FILE_TOO_LARGE"
+        );
+        let mut reader = Cursor::new(b"too many bytes");
+        assert_eq!(
+            hash_stream(&mut reader, 3).unwrap_err().code(),
+            "FILE_TOO_LARGE"
+        );
+        assert_eq!(reader.position(), 4);
+    }
 
     struct ControlledReader<'a> {
         inner: Cursor<Vec<u8>>,

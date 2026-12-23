@@ -14,6 +14,8 @@ impl ToolContext {
                     | "apply_patch"
                     | "patch_check"
                     | "read_file"
+                    | "path_info"
+                    | "file_sha256"
                     | "list_files"
                     | "list_dir"
                     | "search_text"

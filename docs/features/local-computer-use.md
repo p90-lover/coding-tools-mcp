@@ -15,8 +15,9 @@ Closing/minimizing/hiding the monitor revokes authorization when detected; loss 
 - `computer_status`: native availability and the caller workspace's locally enabled session ID.
 - `computer_route`: deterministic API → specialized capability → UIA → vision advice, using caller-supplied availability. It does not invent unavailable APIs or run a second model.
 - `computer_snapshot`: selected-window image plus optional bounded UIA control descriptions. `include_ui:false` uses the screenshot-first path.
+- `computer_list_controls`: list visible controls in the approved window without a screenshot or input. An optional `selector` filters by name, automation ID or role; `limit` accepts 1–50 (default 20). Inspect names, roles, IDs and enabled state before refining an ambiguous selector. Password controls are omitted. `matched_count` counts matches in the scan, `has_more` marks a result limit and `scan_truncated` marks an incomplete Windows scan. Neither a partial list nor its bounds are a click target.
 - `computer_find_control`: unambiguous visible enabled control, selected by name, automation ID and/or role. Truncated searches cannot authorize a unique match.
-- `computer_wait`: check-first window-event-assisted condition wait, with bounded 200 ms polling fallback. This is not a claim of pure UIA-event waiting.
+- `computer_wait`: check-first window-event-assisted wait, with bounded 200 ms polling fallback. `condition: "enabled"` (default) waits for one visible, enabled match; `"visible"` also accepts a disabled control; `"hidden"` waits until no matching control is visible in a complete scan. A hidden result does not contain a control. A truncated scan is never evidence that a control disappeared.
 - `computer_action`: one scoped click/move/type/key/scroll or find/wait/verify step, with a unique request ID.
 - `computer_sequence`: up to eight bounded steps, with RAM-only progress and explicit `resume_from_step`. Execution checks a 20-second budget between steps; native OS calls are not forcibly preempted.
 - `computer_stop`: revoke the caller's scoped session, including when paused. Only the local user can resume or start another session.

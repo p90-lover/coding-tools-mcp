@@ -10,6 +10,10 @@
 // defense-in-depth, not the only line.
 
 function splitHeadersBody(section) {
+  // An empty header block (a part starting with its blank line) defaults to text/plain; the first
+  // blank line inside the body must not be taken as the end of headers.
+  const empty = /^\r?\n/.exec(section);
+  if (empty) return { headers: {}, body: section.slice(empty[0].length) };
   const boundary = section.search(/\r?\n\r?\n/);
   if (boundary === -1) return { headers: parseHeaders(section), body: "" };
   const headerText = section.slice(0, boundary);
@@ -63,6 +67,14 @@ function quotedPrintableBytes(text) {
   return Buffer.from(bytes);
 }
 
+// The part's bytes after its transfer encoding, before any charset: what an attachment's size counts.
+function decodedByteLength(body, headers) {
+  const encoding = (headers["content-transfer-encoding"] || "7bit").toLowerCase();
+  if (encoding === "base64") return Buffer.from(body.replace(/\s+/g, ""), "base64").length;
+  if (encoding === "quoted-printable") return quotedPrintableBytes(body).length;
+  return Buffer.byteLength(body, "utf8");
+}
+
 function decodeBody(body, headers, charset) {
   const encoding = (headers["content-transfer-encoding"] || "7bit").toLowerCase();
   if (encoding === "base64") {
@@ -79,16 +91,64 @@ function decodeHeaderWords(value) {
 }
 
 function decodeEncodedWords(value) {
+  // Adjacent words of one charset are decoded as one byte run: some mailers cut a long subject at
+  // a byte count, through a multi-byte character, and each half alone decodes as U+FFFD.
   return value
     .replace(/(\?=)\s+(?==\?)/g, "$1") // whitespace between adjacent encoded words is not content
-    .replace(/=\?([^?*]+)(?:\*[^?]*)?\?([BbQq])\?([^?]*)\?=/g, (whole, charset, kind, data) => {
-      try {
-        const bytes = kind.toUpperCase() === "B"
-          ? Buffer.from(data, "base64")
-          : quotedPrintableBytes(data.replace(/_/g, " "));
-        return decodeCharset(bytes, charset);
-      } catch { return whole; }
+    .replace(/(?:=\?[^?*]+(?:\*[^?]*)?\?[BbQq]\?[^?]*\?=)+/g, (run) => {
+      let out = "", charset = null, bytes = [];
+      const flush = () => { if (charset !== null) out += decodeCharset(Buffer.concat(bytes), charset); charset = null; bytes = []; };
+      for (const [whole, wordCharset, kind, data] of run.matchAll(/=\?([^?*]+)(?:\*[^?]*)?\?([BbQq])\?([^?]*)\?=/g)) {
+        let decoded;
+        try {
+          decoded = kind.toUpperCase() === "B" ? Buffer.from(data, "base64") : quotedPrintableBytes(data.replace(/_/g, " "));
+        } catch { flush(); out += whole; continue; }
+        if (charset !== null && wordCharset.toLowerCase() !== charset.toLowerCase()) flush();
+        charset = wordCharset;
+        bytes.push(decoded);
+      }
+      flush();
+      return out;
     });
+}
+
+// "filename" from a Content-Disposition, else the Content-Type "name". Mail clients send a
+// non-ASCII name as RFC 2231 (filename*=UTF-8''%E6%97%A5.pdf, maybe split as filename*0*, *1...)
+// or as an RFC 2047 encoded word inside the quotes; both are decoded to the readable name.
+function attachmentFilename(disposition, typeAttrs) {
+  const params = {};
+  for (const m of disposition.matchAll(/;\s*([^\s=;]+)\s*=\s*("(?:[^"\\]|\\.)*"|[^;]*)/g)) {
+    const value = m[2].trim();
+    params[m[1].toLowerCase()] = value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
+  }
+  const extended = (name) => {
+    const pieces = [];
+    for (let i = 0; ; i++) {
+      const key = `${name}*${i}`;
+      if (params[key] != null) pieces.push({ text: params[key], encoded: false });
+      else if (params[`${key}*`] != null) pieces.push({ text: params[`${key}*`], encoded: true });
+      else break;
+    }
+    if (!pieces.length && params[`${name}*`] != null) pieces.push({ text: params[`${name}*`], encoded: true });
+    if (!pieces.length) return null;
+    let charset = "utf-8";
+    const bytes = [];
+    pieces.forEach((piece, index) => {
+      let text = piece.text;
+      if (piece.encoded && index === 0) {
+        const m = /^([^']*)'[^']*'(.*)$/s.exec(text);
+        if (m) { charset = m[1] || charset; text = m[2]; }
+      }
+      if (!piece.encoded) { bytes.push(...Buffer.from(text, "utf8")); return; }
+      for (let i = 0; i < text.length; i++) {
+        if (text[i] === "%" && /^[0-9A-Fa-f]{2}$/.test(text.slice(i + 1, i + 3))) { bytes.push(parseInt(text.slice(i + 1, i + 3), 16)); i += 2; }
+        else bytes.push(...Buffer.from(text[i], "utf8"));
+      }
+    });
+    return decodeCharset(Buffer.from(bytes), charset);
+  };
+  const name = extended("filename") ?? params.filename ?? extended("name") ?? typeAttrs?.name ?? null;
+  return name ? decodeHeaderWords(name) : null;
 }
 
 function parseSection(section, out) {
@@ -96,9 +156,7 @@ function parseSection(section, out) {
   const { type, attrs } = contentType(headers);
   const disposition = headers["content-disposition"] || "";
   if (disposition.split(";", 1)[0].trim().toLowerCase() === "attachment") {
-    const decoded = decodeBody(body, headers, attrs.charset);
-    const nameMatch = /filename="?([^";]+)"?/i.exec(disposition);
-    out.attachments.push({ filename: nameMatch?.[1] ?? null, mimeType: type, size: decoded.length });
+    out.attachments.push({ filename: attachmentFilename(disposition, attrs), mimeType: type, size: decodedByteLength(body, headers) });
     return;
   }
   if (type.startsWith("multipart/") && attrs.boundary) {

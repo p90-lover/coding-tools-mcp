@@ -12,6 +12,7 @@ function createKeysmithManaged({
   codexDir,
   expectedScriptSha256 = RELEASE_SHA256,
   execFileImpl = execFile,
+  timeoutMs = 90_000,
 }) {
   if (expectedScriptSha256 !== RELEASE_SHA256) throw new Error("Unsupported Keysmith release hash");
   if (typeof pythonExecutable !== "string" || !pythonExecutable.trim()) {
@@ -141,7 +142,7 @@ function createKeysmithManaged({
           encoding: "utf8",
           maxBuffer: 128 * 1024,
           shell: false,
-          timeout: 90_000,
+          timeout: timeoutMs,
           windowsHide: true,
         }, done);
         child?.stdin?.end();

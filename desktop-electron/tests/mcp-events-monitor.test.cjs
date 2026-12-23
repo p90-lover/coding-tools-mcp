@@ -201,3 +201,86 @@ test("helpers keep credentials out of targets and bound the stall setting", () =
   assert.equal(stallMinutesFrom({ CODING_TOOLS_EVENT_STALL_MINUTES: "0" }), 5);
   assert.ok(!redact("https://u:secret@example.test").includes("secret"));
 });
+
+test("a full queue that drops the report being sent still sends the one after it", async () => {
+  let clock = Date.parse("2026-09-30T12:00:00Z");
+  let mode = "down";
+  let release = null;
+  const delivered = [];
+  const monitor = createMcpEventMonitor({
+    report: async (entry) => {
+      if (mode === "down") throw new Error("headless not running");
+      if (mode === "slow") {
+        mode = "up";
+        await new Promise((resolve) => { release = resolve; });
+      }
+      delivered.push(entry.data.trace_id);
+    },
+    now: () => clock,
+    bridgeHealthUrl: () => null,
+    proxyUrl: () => null,
+  });
+  // 50 reports wait while the headless service is down (20 per rate window).
+  for (let index = 0; index < 50; index += 1) {
+    if (index % 20 === 0) clock += 11 * 60_000;
+    monitor.turnEvent({ type: "end", traceId: `trace_${String(index).padStart(3, "0")}`, status: "failed" });
+  }
+  await monitor.flush();
+  assert.equal(monitor.snapshot().pending, 50);
+  // The service is back; the first report is on its way when one more arrives and the full queue drops its oldest.
+  mode = "slow";
+  const flushing = monitor.flush();
+  await new Promise((resolve) => setImmediate(resolve));
+  monitor.turnEvent({ type: "end", traceId: "trace_new", status: "failed" });
+  release();
+  await flushing;
+  await monitor.flush();
+  assert.equal(monitor.snapshot().pending, 0);
+  assert.equal(delivered[0], "trace_000");
+  assert.ok(delivered.includes("trace_001"), "the report after the one in flight was dropped unsent");
+  assert.equal(delivered.length, 51);
+});
+
+test("an outage that hit the rate limit is reported once the limit allows, and no lone resolve is sent", async () => {
+  const h = harness({ bridge: "http://127.0.0.1:17841/healthz" });
+  for (let index = 0; index < 20; index += 1) {
+    h.monitor.turnEvent({ type: "end", traceId: `trace_${index}_burst`, status: "failed" });
+  }
+  h.probes.http.push({ ok: false, code: "ECONNREFUSED" }, { ok: false, code: "ECONNREFUSED" });
+  await h.monitor.tick();
+  await h.monitor.tick();
+  assert.equal(h.emitted(EVENTS.bridgeDown).length, 0, "the rate limit holds the report back");
+  h.advance(11 * 60_000);
+  h.probes.http.push({ ok: false, code: "ECONNREFUSED" });
+  await h.monitor.tick();
+  assert.equal(h.emitted(EVENTS.bridgeDown).length, 1, "the bridge outage still open is reported once the window allows");
+  h.probes.http.push({ ok: true });
+  await h.monitor.tick();
+  assert.equal(h.resolved().length, 1);
+
+  // Recovered before the limit allowed a report: nothing was sent, so nothing is resolved.
+  for (let index = 0; index < 20; index += 1) {
+    h.monitor.turnEvent({ type: "end", traceId: `trace_${index}_again`, status: "failed" });
+  }
+  h.probes.http.push({ ok: false, code: "ECONNREFUSED" }, { ok: false, code: "ECONNREFUSED" }, { ok: true });
+  await h.monitor.tick();
+  await h.monitor.tick();
+  await h.monitor.tick();
+  assert.equal(h.resolved().length, 1);
+});
+
+test("an incident held back by the rate limit is logged once, not at every check", async () => {
+  let clock = Date.parse("2026-09-30T12:00:00Z");
+  const warnings = [];
+  const monitor = createMcpEventMonitor({
+    report: async () => {},
+    logger: { warn: (event) => warnings.push(event), debug() {} },
+    now: () => clock,
+    bridgeHealthUrl: () => "http://127.0.0.1:17841/healthz",
+    proxyUrl: () => null,
+    probeHttp: async () => ({ ok: false, code: "ECONNREFUSED" }),
+  });
+  for (let index = 0; index < 20; index += 1) monitor.turnEvent({ type: "end", traceId: `trace_${index}_burst`, status: "failed" });
+  for (let index = 0; index < 6; index += 1) { await monitor.tick(); clock += 30_000; }
+  assert.deepEqual(warnings.filter((event) => event === "mcp_events.rate_limited"), ["mcp_events.rate_limited"]);
+});

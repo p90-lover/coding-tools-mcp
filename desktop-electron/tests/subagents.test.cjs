@@ -1156,7 +1156,7 @@ test("a save the disk refuses is undone and reported", async () => {
 });
 
 test("a subagent still working when the app restarts comes back with it, and its chat can still read and resume it", async () => {
-  const dir = fs.mkdtempSync(path.join(__dirname, "..", "..", "subagents-restart-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-restart-"));
   const sessions = new Map();
   const sent = [];
   const harness = {
@@ -1189,7 +1189,7 @@ test("a subagent still working when the app restarts comes back with it, and its
 
 /** A subagent started, then the app restarted `awayMs` later; the second service is the app after its restart. */
 async function restartedSubagent(awayMs, afterRestart) {
-  const dir = fs.mkdtempSync(path.join(__dirname, "..", "..", "subagents-restart-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-restart-"));
   const sessions = new Map();
   const sent = [];
   let clock = 1_000_000;
@@ -1367,4 +1367,20 @@ test("when ao:codex is allowed, subagent_models lists Codex own-account models l
     assert.equal(w.spawned[0].model, "gpt-6.2-sol");
     assert.equal(w.spawned[0].effort, "high");
   } finally { await w.cleanup(); }
+});
+
+test("a finished subagent whose release failed is not left stopping", async () => {
+  // Bug hunt 2026-11-24 W4: stop() set `stopping` up front and cleared it only on success, so a
+  // completed child whose exit AO refused stayed "stopping" for good and every message to it failed.
+  const w = world({ settings: { releaseWhenDone: false } });
+  try {
+    const child = parse(await w.service.call("chat-1", "ws-1", "subagent_start", { agent: "explorer", task: "Read one" }));
+    w.sessions.set(child.subagent_id, { turnState: "completed", answer: "Done" });
+    await w.service.call("chat-1", "ws-1", "subagent_result", { subagent_id: child.subagent_id, wait_seconds: 0 });
+    w.harness.exitAgent = async () => ({ ok: false });
+    await assert.rejects(w.service.stopParent("chat-1"), /shutdown is unconfirmed/);
+    const saved = w.service.runs().find(run => run.subagent_id === child.subagent_id);
+    assert.equal(saved.state, "completed");
+    assert.equal(saved.stopping, undefined, "not shown as stopping");
+  } finally { w.cleanup(); }
 });

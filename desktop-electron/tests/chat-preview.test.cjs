@@ -1089,8 +1089,8 @@ test("a running agent keeps its tools across an app restart: same port, its cred
   t.after(() => second.close());
   await second.listen();
   const list = await post(url, { jsonrpc: "2.0", id: id++, method: "tools/list" }, { authorization: headers.Authorization });
-  // show_in_chat comes with every agent's tools (#386); open_plan with every top-level agent's (not subagents or previews).
-  assert.deepEqual(list.result.tools.map((tool) => tool.name), ["read_file", "show_in_chat", "open_plan"], "the old address and credential still work");
+  assert.deepEqual(list.result.tools.map((tool) => tool.name),
+    ["read_file", "query_json", "parse_diagnostics", "show_in_chat", "open_plan"], "the old address and credential still work");
   const forged = await new Promise((resolve) => {
     const request = http.request(url, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer forged" } },
       (response) => { response.resume(); resolve(response.statusCode); });
@@ -1181,4 +1181,27 @@ test("the PR row reads gh again when a turn ends, so a pull request the agent ju
   assert.equal(runs.length, 2, "readers asking about the same turn still share one gh run");
   await env.tools.pullRequest({ sessionId: "ao-1", refreshKey: "1:idle:t1" });
   assert.equal(runs.length, 2, "reopening the details within 2 minutes reads nothing");
+});
+test("a page that stops answering fails a click or screenshot instead of hanging it", async () => {
+  // Bug hunt 2026-11-24 C4: only Runtime.evaluate had a timeout; Input.* and Page.captureScreenshot
+  // wait for the renderer, so a page stuck in a loop hung the agent's tool call for good.
+  const views = [];
+  const service = createChatPreviews({
+    createView: () => { const view = fakeView({}); views.push(view); return view; },
+    attachView() {}, detachView() {}, contentSize: () => [1600, 1000], blockedPorts: () => [], logger: { warn() {} },
+    protocolTimeoutMs: 50,
+  });
+  try {
+    assert.equal((await service.call("s1", "preview_open", { url: "http://localhost:5173/" }, { permit: async () => true })).isError, false);
+    const real = views[0].webContents.debugger.sendCommand.bind(views[0].webContents.debugger);
+    views[0].webContents.debugger.sendCommand = (method, params) =>
+      /^(Input\.|Page\.captureScreenshot|Emulation\.)/.test(method) ? new Promise(() => {}) : real(method, params);
+    const started = Date.now();
+    const click = await service.call("s1", "preview_click", { x: 1, y: 1 });
+    assert.equal(click.isError, true);
+    assert.match(click.content[0].text, /did not answer/);
+    const shot = await service.call("s1", "preview_screenshot", {});
+    assert.equal(shot.isError, true);
+    assert.ok(Date.now() - started < 2_000, "both fail within their bound");
+  } finally { service.closeAll(); }
 });

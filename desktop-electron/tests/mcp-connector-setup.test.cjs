@@ -287,6 +287,33 @@ test("an ownership failure names the check that stopped it, in fixed words only"
   for (const snapshot of [html, denied]) assert(!JSON.stringify(snapshot.errorCause).includes(accountId), "no account id in the cause");
 });
 
+
+test("ASDK connector metadata is captured for tunnel verification and does not fail ownership inspection", async t => {
+  const tunnelId = `tunnel_${"a".repeat(32)}`;
+  const asdkId = `asdk_app_${"c".repeat(32)}`;
+  const url = `https://chatgpt.com/backend-api/aip/connectors/${asdkId}?include_actions=false`;
+  const network = fakeMcpNetwork();
+  const observer = await observeMcpSetupContext({ debugger: network.debuggerClient }, tunnelId);
+  t.after(() => observer.dispose());
+  network.observed("GET", url, {}, {
+    id: asdkId, name: "Coding Tools Native2", connector_type: "MCP", tunnel_id: tunnelId,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const snapshot = observer.snapshot();
+  assert.equal(snapshot.error, null);
+  assert.deepEqual(snapshot.connectors, [{ id: asdkId, name: "Coding Tools Native2", tunnelId, connectorType: "MCP" }]);
+
+  const denied = fakeMcpNetwork();
+  const deniedObserver = await observeMcpSetupContext({ debugger: denied.debuggerClient }, tunnelId);
+  t.after(() => deniedObserver.dispose());
+  const emit = (method, params) => denied.debuggerClient.emit("message", {}, method, params);
+  emit("Network.requestWillBeSent", { requestId: "1", request: { method: "GET", url, headers: {} } });
+  emit("Network.responseReceived", { requestId: "1", response: { url, status: 404, mimeType: "application/json" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(deniedObserver.snapshot().error, null, "a missing ASDK connector cannot fail workspace ownership");
+  assert.deepEqual(deniedObserver.snapshot().connectors, []);
+});
+
 test("a new Platform login cannot combine its identity with the previous user's org proof", async t => {
   const network = fakeMcpNetwork(), tunnelId = `tunnel_${"a".repeat(32)}`, org = "org-fixture";
   const observer = await observeMcpSetupContext({ debugger: network.debuggerClient }, tunnelId);
@@ -332,6 +359,7 @@ test("a setup window that moved is named by host and path only", () => {
 test("the production connector action verifies fresh owner and workspace proof before each mutation", async t => {
   const personalId = "6d4774fd-0e67-4b5b-a3b7-4c0e61357122", businessId = "602b5d8d-e211-49b1-9762-206108d52954";
   const tunnelId = `tunnel_${"a".repeat(32)}`, initialUser = "user-fixture", org = "org-fixture";
+  const asdkId = `asdk_app_${"c".repeat(32)}`, asdkHref = `/plugins/plugin_${asdkId}`;
   for (const scenario of [
     { name: "Personal free succeeds with its actual observed workspace" },
     { name: "Business succeeds with its distinct binding", business: true },
@@ -396,6 +424,8 @@ test("the production connector action verifies fresh owner and workspace proof b
     { name: "a reason that is not one of the page's fixed words is not logged", existing: true, identityMissing: true,
       unverifiedReason: "Tunnel tunnel_" + "b".repeat(32),
       error: error => /unverified/i.test(error.message) && error.ownershipCause === undefined },
+    { name: "an existing ASDK connector binds from captured tunnel metadata when the plugin page has no Tunnel ID field", existing: true, identityMissing: true, asdk: true },
+    { name: "an existing ASDK connector with a different captured tunnel stays unverified", existing: true, identityMissing: true, asdk: true, asdkWrongTunnel: true, error: /unverified/i },
     { name: "consent is not confirmed after a later workspace switch", change: "consent", error: /context|workspace.*changed/i, submitted: true },
     { name: "a targeted primary account retains the same owner and workspace checks", primary: true },
     { name: "an exact account binding rechecks ownership and consent without creating again", existing: true, bound: true },
@@ -414,6 +444,9 @@ test("the production connector action verifies fresh owner and workspace proof b
     { name: "an unavailable shared plugin does not seed a member binding", business: true, shared: true, transient: true, sharedUnavailable: true, error: /plugin connection/ },
     { name: "a transient publisher result cannot be replayed", business: true, shared: true, transient: true, replay: true },
     { name: "an owner creator explicitly selects its intended workspace in a fresh popup", business: true, selectAdmin: true },
+    { name: "an owner creator re-selects its workspace after Platform returns to a different one", business: true, platformResetsWorkspace: true },
+    { name: "an in-place plugins navigation after Platform returns does not abort Official Connect", business: true, platformResetsWorkspace: true, inplaceAfterPlatform: true },
+    { name: "a late Platform metadata refresh after returning to plugins does not abort Official Connect", business: true, platformResetsWorkspace: true, latePlatformMetadata: true },
     // Live 2026-11-13: the shown account's card read "ChatGPT verification is required in Coding Tools
     // Browser" while it was signed in: the Browser's own page (no ChatGPT tab open, a failed load)
     // answered "signed out" without asking. The setup's page proves the session for every account.
@@ -453,7 +486,7 @@ test("the production connector action verifies fresh owner and workspace proof b
       ...(scenario.oversized ? { padding: "x".repeat(64 * 1024) } : {}) });
     fs.writeFileSync(bindingPath, original);
     const network = fakeMcpNetwork(), counts = { create: 0, open: 0, confirm: 0 };
-    let platformVisits = 0, blockedRedirects = 0, sessionReads = 0;
+    let platformVisits = 0, blockedRedirects = 0, sessionReads = 0, platformWorkspaceReset = false;
     let accountId = scenario.business && !scenario.selectAdmin ? businessId : personalId, userId = initialUser, destroyed = false, busy = false, url = "about:blank", windowCount = 0;
     let workspaceRole = scenario.shared ? "standard-user" : scenario.creatorRole ?? "account-owner", publishing = false, held = false, publisherResult;
     const runtimeHost = runtime();
@@ -473,6 +506,13 @@ test("the production connector action verifies fresh owner and workspace proof b
       isDestroyed: () => destroyed,
       executeJavaScript: async script => {
         if (script.includes('fetch("/api/auth/session"')) {
+          if (platformVisits > 0 && scenario.inplaceAfterPlatform) {
+            contents.emit("did-start-navigation", {}, url, true, true);
+          }
+          if (platformVisits > 0 && scenario.latePlatformMetadata) {
+            network.observed("GET", "https://api.openai.com/v1/tunnels", { "openai-organization": org }, { tunnels: [{ id: tunnelId,
+              creator: userId, workspace_ids: [businessId], organization_ids: [] }] });
+          }
           const entry = id => ({ can_access_with_session: true, account: { account_id: id, account_user_role: workspaceRole,
             structure: id === personalId ? "personal" : "workspace", plan_type: id === personalId ? "free" : "team", name: "Fixture workspace", is_deactivated: false } });
           const requested = script.match(/activeAccountId: "([a-f0-9-]+)"/)?.[1] || accountId;
@@ -507,7 +547,7 @@ test("the production connector action verifies fresh owner and workspace proof b
             throw new Error("Existing connector exact tunnel identity is unverified. Creation and connection were not attempted.");
           }
           if (scenario.existing) {
-            return { prepared: true, existing: true, href: "/plugins/plugin_fixture" };
+            return { prepared: true, existing: true, href: scenario.asdk ? asdkHref : "/plugins/plugin_fixture" };
           }
           if (scenario.change === "workspace") { accountId = businessId; select(accountId); }
           if (scenario.change === "owner-role") workspaceRole = "account-admin";
@@ -594,7 +634,17 @@ test("the production connector action verifies fresh owner and workspace proof b
               });
             } else observePlatform();
           } else if (next.startsWith("https://chatgpt.com/plugins")) {
+            if (scenario.platformResetsWorkspace && platformVisits > 0 && !platformWorkspaceReset) {
+              accountId = personalId;
+              platformWorkspaceReset = true;
+            }
             select(accountId);
+            if (scenario.asdk && /\/plugins\/plugin_asdk_app_/.test(next)) {
+              network.observed("GET", `https://chatgpt.com/backend-api/aip/connectors/${asdkId}?include_actions=false`, {}, {
+                id: asdkId, name: currentConnectorSettings(runtime()).name, connector_type: "MCP",
+                tunnel_id: scenario.asdkWrongTunnel ? `tunnel_${"b".repeat(32)}` : tunnelId,
+              });
+            }
             if (scenario.redirect) {
               const destination = "https://frame.invalid/redirect", mainFrame = scenario.redirect === "unknown" ? undefined : scenario.redirect === "main";
               const event = { preventDefault() { blockedRedirects++; }, ...(scenario.details ? { url: destination, isMainFrame: mainFrame } : {}) };

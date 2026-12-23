@@ -160,7 +160,10 @@ function createCodingToolsAppsMcp({ getHost } = {}) {
     const input = asRecord(args);
     // Never a read: the call is refused below, and until then it is held to the focused window.
     if (personOnly(input.moduleId) || personOnly(input.handle)) return false;
-    const id = text(input.moduleId) || text(input.handle);
+    // The same module callTool will run: apps_call takes moduleId first, apps_invoke takes handle first.
+    const id = tool === "apps_invoke"
+      ? text(input.handle) || text(input.moduleId)
+      : text(input.moduleId) || text(input.handle);
     const operation = text(input.operation);
     if (!host || typeof host.isReadOnly !== "function" || !id || !operation) return false;
     return host.isReadOnly(id, operation) === true;

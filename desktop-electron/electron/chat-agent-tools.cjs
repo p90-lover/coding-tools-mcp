@@ -63,6 +63,7 @@ const path = require("node:path");
 const { PREVIEW_TOOL_DEFS, PREVIEW_TOOLS, visualizeReference, visualizeFragmentError } = require("./chat-preview.cjs");
 const { SUBAGENT_TOOL_DEFS, SUBAGENT_TOOLS } = require("./subagents.cjs");
 const { CHAT_HISTORY_TOOL_DEFS, CHAT_HISTORY_TOOLS } = require("./chat-history.cjs");
+const { DEVELOPER_TOOL_DEFS, DEVELOPER_TOOLS, callDeveloperTool } = require("./chat-developer-tools.cjs");
 const { IMAGE_TOOL_DEFS } = require("./chat-images.cjs");
 const { MAX_SECRET, MAX_SECRETS, redactHandoffCredentials } = require("./chat-redaction.cjs");
 
@@ -156,7 +157,7 @@ const WINDOWS = process.platform === "win32";
 
 // Default on: everything stays inside the session's worktree.
 const AGENT_TOOLS = new Set([
-  "read_file", "list_dir", "list_files", "search_text", "grep_text",
+  "read_file", "path_info", "file_sha256", "list_dir", "list_files", "search_text", "grep_text",
   "apply_patch", "patch_check",
   "git_status", "git_diff", "git_log", "git_show", "git_blame",
   "view_image", "image_info", "compare_images", "ocr_image", "generate_image",
@@ -166,6 +167,7 @@ const AGENT_TOOLS = new Set([
   // Not in the worktree, but offered only while the person has an approved SSH host, and every call
   // is judged and confirmed (sshExecCall): see SSH_EXEC below.
   "ssh_exec",
+  ...DEVELOPER_TOOLS,
 ]);
 // The app's own agent tool (not headless's): brings a pane of the chat forward for the user. It is
 // the only way the side panel opens without a click: pages, commands and subagents never open it by
@@ -477,7 +479,7 @@ const COMMAND_LIST_DEFS = Object.freeze([{
 // Opt-in: these see the screen and drive the mouse and keyboard, outside any worktree.
 const DESKTOP_TOOLS = new Set([
   "computer_status", "computer_route", "computer_snapshot", "computer_list_windows", "computer_select_window",
-  "computer_find_control", "computer_wait", "computer_action", "computer_sequence", "computer_stop",
+  "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence", "computer_stop",
   "capture_screenshot", "capture_window", "capture_process", "ocr_screen", "list_windows", "list_displays", "vision_status",
   "computer_guide",
 ]);
@@ -512,6 +514,7 @@ const CONFIRMED_TOOLS = new Map([
   ["computer_list_windows", "list the windows open on your desktop"],
   ["computer_select_window", "use a window on your screen"],
   ["computer_snapshot", "capture the window it controls"],
+  ["computer_list_controls", "read the visible controls in the window it controls"],
   ["computer_find_control", "look for a control in the window it controls"],
   ["computer_wait", "wait for a control in the window it controls"],
   ["computer_action", "click or type in the window it controls"],
@@ -563,12 +566,12 @@ function sshExecDef(hosts) {
 const UNREVIEWED_DESKTOP = new Set(["computer_status", "computer_stop", "computer_route", "vision_status", "computer_guide"]);
 // Calls that act on the window under control: its app must be one the chat may use.
 const CONTROL_TOOLS = new Set([
-  "computer_select_window", "computer_find_control", "computer_wait", "computer_action", "computer_sequence",
+  "computer_select_window", "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence",
 ]);
 // As in Codex's Computer Use, the person's yes is per app, not per step: once a chat may use the
 // app whose window is under control, these run there without the reviewer (computerStepAllowed),
 // unless Computer use > "Review each step" is on.
-const IN_APP_STEPS = new Set(["computer_snapshot", "computer_find_control", "computer_wait", "computer_action", "computer_sequence"]);
+const IN_APP_STEPS = new Set(["computer_snapshot", "computer_list_controls", "computer_find_control", "computer_wait", "computer_action", "computer_sequence"]);
 // The agents' names as the person knows them, for "Allow <agent> to use <app>?".
 const AGENT_NAMES = Object.freeze({ "claude-code": "Claude Code", codex: "Codex", "codex-native": "Codex", agy: "Antigravity",
   opencode: "opencode", cline: "Cline", gemini: "Gemini" });
@@ -680,6 +683,7 @@ const CHAT_TOOL_ADDONS = createChatToolRegistry({ agent: AGENT_TOOLS, terminal: 
 const { groups: GROUPS, groupOf } = CHAT_TOOL_ADDONS;
 const LOCAL_TOOL_NAMES = new Set([
   ...PREVIEW_TOOLS, ...SUBAGENT_TOOLS, ...GOAL_TOOLS, ...CHAT_HISTORY_TOOLS, ...WATCH_TOOLS, ...MONITOR_TOOLS,
+  ...DEVELOPER_TOOLS,
   "show_in_chat", "open_plan", "schedule_wakeup", "capture_process", "app_processes", "view_app", "generate_image",
   "computer_guide", "rename_chat", "move_chat", "redact_message", "app_layout", "list_commands", "push_notification", "sleep",
   "ssh_exec",
@@ -705,7 +709,8 @@ const COMMAND_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 // Path arguments per tool, taken from the tool schemas (registry_definitions.rs) and the headless
 // dispatch's own default-cwd rewriting (dispatch.rs apply_default_cwd).
 const PATH_ARGUMENTS = Object.freeze({
-  read_file: ["path"], list_dir: ["path"], list_files: ["path"], search_text: ["path"], grep_text: ["path"],
+  read_file: ["path"], path_info: ["path"], file_sha256: ["path"], list_dir: ["path"], list_files: ["path"],
+  search_text: ["path"], grep_text: ["path"],
   git_status: ["path"], git_diff: ["path"], git_log: ["path"], git_show: ["path"], git_blame: ["path"],
   view_image: ["path"], image_info: ["path"], compare_images: ["before_path", "after_path"], ocr_image: ["path"],
   exec_command: ["workdir", "cwd"],
@@ -1070,8 +1075,10 @@ function criticalFile(target) {
 
 // Characters that would hide or disguise text in a dialog: controls (Cc), format characters such
 // as bidi overrides and zero-width spaces (Cf), line and paragraph separators (Zl, Zp), spaces
-// other than U+0020 (Zs), surrogates, private-use and unassigned code points.
-const INVISIBLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$/u;
+// other than U+0020 (Zs), surrogates, private-use and unassigned code points, and whatever else
+// Unicode says draws nothing (Default_Ignorable_Code_Point): Hangul fillers, which are letters
+// drawn as blank space, and variation selectors and the grapheme joiner, marks drawn as nothing.
+const INVISIBLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}\p{Default_Ignorable_Code_Point}]$/u;
 // Right-to-left text: every code point whose Bidi_Class is R or AL, as the ranges where those are
 // the default (DerivedBidiClass.txt): Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic, their
 // presentation forms, and the RTL scripts beyond the BMP (Kharoshthi, Old Turkic, Adlam and more).
@@ -1315,6 +1322,10 @@ function withoutConsent(args) {
 /** The call's arguments with every path scoped to the worktree; throws ScopeError on any escape. */
 async function scopeArguments(name, args, root) {
   const scoped = { ...args };
+  // A null directory is no directory: headless takes `workdir` over `cwd` whenever the key is
+  // present, null included, so `{ workdir: null, cwd: "src" }` ran in the worktree root while the
+  // dialog (and the sandbox) used src.
+  if (name === "exec_command") for (const key of ["workdir", "cwd"]) if (scoped[key] === null) delete scoped[key];
   // One path at a time, in the same order as before, so the first refusal is the one reported.
   if (Object.hasOwn(scoped, "project_root")) scoped.project_root = await scopePath(root, scoped.project_root, "project_root");
   for (const key of PATH_ARGUMENTS[name] ?? []) {
@@ -1441,7 +1452,7 @@ function instructionsFor(groups, { bypass = false, sandboxed = false, autoReview
           + "computer_list_windows, then computer_select_window with the window_id and pid of the window you need. The user is "
           + "asked once to allow that app for this chat (the call waits for their answer; an app they always allow is not "
           + "asked), and control starts on that window. Use the session_id it returns with computer_snapshot, "
-          + "computer_find_control, computer_wait, computer_action and computer_sequence: in an app the user allowed they run "
+          + "computer_list_controls, computer_find_control, computer_wait, computer_action and computer_sequence: in an app the user allowed they run "
           + "without a review per step, so look (computer_snapshot) before you act and check the result after. Control acts "
           + "only on that window; to use another app, select its window the same way. Before your first computer_action, read computer_guide: it gives "
           + "every method's parameters, how to find a control (accessibility index first, vision last) and the fastest way to a "
@@ -1902,8 +1913,7 @@ function createChatAgentTools({
   async function listTools(entry) {
     if (entry.previewOnly) return allowed(entry, "preview") ? [...PREVIEW_TOOL_DEFS] : [];
     const catalog = await requestHeadless(`/api/v1/tools/catalog?workspace_id=${encodeURIComponent(entry.workspaceId)}`, null, { method: "GET" });
-    // The preview's tools are the app's own, not headless's.
-    const own = [...COMMAND_LIST_DEFS, ...(canWatch(entry) ? WATCH_TOOL_DEFS : []), ...(canMonitor(entry) ? MONITOR_TOOL_DEFS : []),
+    const own = [...DEVELOPER_TOOL_DEFS, ...COMMAND_LIST_DEFS, ...(canWatch(entry) ? WATCH_TOOL_DEFS : []), ...(canMonitor(entry) ? MONITOR_TOOL_DEFS : []),
       ...ATTENTION_TOOL_DEFS.filter(tool => tool.name !== "push_notification" || canNotify(entry)),
       ...(allowed(entry, "preview") ? PREVIEW_TOOL_DEFS : []), ...(allowed(entry, "subagents") ? SUBAGENT_TOOL_DEFS : []), ...SHOW_TOOL_DEFS,
       ...(canPlan(entry) ? [OPEN_PLAN_DEF] : []), ...(canWake(entry) ? WAKE_TOOL_DEFS : []), ...(canGoal(entry) ? GOAL_TOOL_DEFS : []),
@@ -2810,6 +2820,7 @@ function createChatAgentTools({
       return inputError("Tool arguments must be a JSON object; nothing was run.");
     }
     const given = params.arguments ?? {};
+    if (DEVELOPER_TOOLS.has(name)) return callDeveloperTool(name, given, inputError);
     if (name === "exec_command" && (typeof given.cmd !== "string" || !given.cmd.trim())) {
       return inputError("exec_command needs a nonempty cmd string (not command); nothing was run.");
     }
@@ -3103,7 +3114,7 @@ function createChatAgentTools({
       exitCode: Number.isInteger(value.exit_code) ? value.exit_code : null };
     if (name === "exec_command") {
       const command = Object.assign(entry.commands.get(id) ?? { id, cmd: String(args.cmd ?? "").slice(0, 2000),
-        workdir: String(args.workdir ?? "."), startedAt: now(), root: entry.root }, status, sandboxed ? { sandboxed: true } : {});
+        workdir: String(args.workdir ?? args.cwd ?? "."), startedAt: now(), root: entry.root }, status, sandboxed ? { sandboxed: true } : {});
       entry.commands.set(id, command);
       while (entry.commands.size > MAX_TRACKED_COMMANDS) {
         const oldest = [...entry.commands.values()].filter((command) => command.status !== "running").sort((left, right) => left.startedAt - right.startedAt)[0];
@@ -3693,6 +3704,8 @@ function createChatAgentTools({
         entry.commands = other.commands;
         entry.commandState = other.commandState;
         entry.root ??= other.root;
+        // The chat's Plan pane, as bind() keeps it: the new credential is the session's from now on.
+        if (other.workspaceId === entry.workspaceId && other.livePlan) entry.livePlan = other.livePlan;
         for (const origin of other.origins) entry.origins.add(origin);
         entry.supersedes.push(other.key);
       }

@@ -76,18 +76,20 @@ function openReviewServer(executable, root, env, signal, spawnProcess, onStop = 
   const abandoned = new Set();
   let onClosed;
   const closed = new Promise(resolve => { onClosed = resolve; });
-  const stop = () => {
+  const stop = (cause) => {
     if (stopped) return;
     stopped = true;
     signal.removeEventListener("abort", stop);
-    for (const reply of pending.values()) reply.reject(new Error("The native reviewer did not complete the request"));
+    // A start failure keeps its code (ENOENT: Codex missing or quarantined), which reads as unavailable.
+    const code = cause instanceof Error && typeof cause.code === "string" ? cause.code : undefined;
+    for (const reply of pending.values()) reply.reject(Object.assign(new Error("The native reviewer did not complete the request"), code ? { code } : {}));
     pending.clear();
     child.stdin.destroy();
     child.kill();
     try { onStop(protocolBreak); } catch { /* the pool's own bookkeeping */ }
   };
   child.once("close", () => { stop(); onClosed(); });
-  child.once("error", () => { stop(); onClosed(); });
+  child.once("error", (error) => { stop(error); onClosed(); });
   child.stdin.on("error", stop);
   child.stdout.on("error", stop);
   signal.addEventListener("abort", stop, { once: true });
@@ -245,12 +247,23 @@ function createGuardianReview({ stateDir, authFile, executable, env = process.en
     return entry.gone;
   }
 
+  // The app's quit does not wait for close(), so a quit soon after a review leaves that server's
+  // profile (with its sign-in) behind. This run's first server clears what an earlier run left,
+  // before any profile of its own exists; one still held by a process is left for the next run.
+  let leftoversSwept = null;
+  async function sweepLeftovers() {
+    const names = await fs.readdir(stateDir).catch(() => []);
+    await Promise.all(names.filter((name) => /^review-[A-Za-z0-9]+$/.test(name))
+      .map((name) => fs.rm(path.join(stateDir, name), { recursive: true, force: true, maxRetries: 2 }).catch(() => {})));
+  }
+
   /** A new server, registered at once so that concurrent reviews share it while it signs in. */
   function newServer(binary, account, key) {
     const entry = { key, active: 0, dead: false, protocolBreak: false, retired: false, stale: false, idleTimer: null, root: null, server: null, ready: null, gone: null, reviewModel: REVIEW_MODEL };
     servers.add(entry);
     entry.ready = (async () => {
       await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+      await (leftoversSwept ??= sweepLeftovers());
       entry.root = await fs.mkdtemp(path.join(stateDir, "review-"));
       await fs.mkdir(path.join(entry.root, "tmp"), { recursive: true, mode: 0o700 });
       if (entry.retired) throw new Error("The native reviewer pool is closed");

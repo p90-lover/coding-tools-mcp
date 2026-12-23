@@ -29,21 +29,28 @@ const ALLOWED = {
   "browser-account-mcp.cjs": 1,
   // The prior port record is captured before the first await; ready apps are rejected before IO.
   "browser-debugging.cjs": 1,
-  "browser-host.cjs": 3, "ca-distrust.cjs": 5, "chat-agent-tools.cjs": 4, "chat-archive.cjs": 1, "chat-edits.cjs": 1,
-  "chat-goals.cjs": 2, "chat-loops.cjs": 1, "chat-mcp-servers.cjs": 1, "chat-sandbox.cjs": 5, "chat-wakeups.cjs": 1,
+  "browser-host.cjs": 3, "ca-distrust.cjs": 5, "chat-agent-tools.cjs": 4, "chat-archive.cjs": 1,
+  // chat-edits, chat-loops, chat-wakeups, chat-schedules +1 (2026-11-25): a torn state file is renamed
+  // aside (renameSync) in the same one read at startup, when the workflow is created, as chat-goals.cjs
+  // already did; chat-mcp-servers +1 for the same in load(), the rare read before preload() (async).
+  "chat-edits.cjs": 2, "chat-goals.cjs": 2, "chat-loops.cjs": 2, "chat-mcp-servers.cjs": 2, "chat-sandbox.cjs": 5, "chat-wakeups.cjs": 2,
   // /schedule reads its saved schedules once, when the workflow is created at startup; it saves off the main thread.
-  "chat-schedules.cjs": 1,
+  "chat-schedules.cjs": 2,
   "chatgpt-desktop-sync.cjs": 1, "chatgpt-desktop.cjs": 25, "codex-chat-lifecycle-sync.cjs": 9,
   "codex-thread-accounts.cjs": 2, "codex-thread-stats.cjs": 1, "computer-control.cjs": 4, "cpa-antigravity-reauth.cjs": 4,
   // +9 (#1251): the account migration to Provider Manager kinds and the retired-plugin Trash step run in
   // CPA's own wrapper process (cpa-managed.cjs run/refresh), never on Electron main, which only asks
   // helperPricesPath for a path.
-  "cpa-codex-long-run.cjs": 6, "cpa-managed.cjs": 54, "durable-state.cjs": 5, "external-services.cjs": 27,
+  // +4: the management-key file read, its removal when it cannot be narrowed, and the two access commands
+  // (shareManagementKey) run only in CPA's wrapper process.
+  "cpa-codex-long-run.cjs": 6, "cpa-managed.cjs": 58, "durable-state.cjs": 5, "external-services.cjs": 27,
   "extra-tunnels.cjs": 5, "gui-update.cjs": 12, "headless-host.cjs": 11, "in-use-files.cjs": 4,
   "keysmith-ipc.cjs": 3, "keysmith-managed.cjs": 11, "logging.cjs": 8, "loopback-mesh.cjs": 1,
   // +1: the off-system-drive temporary folder is made once at startup, before any window or child
   // exists (system-drive.cjs): Chromium's helpers read TEMP as they start.
-  "main.cjs": 25,
+  // main.cjs 25 -> 23 (bug hunt 2026-11-24 I3): Open folder and Reveal file stat the path off the main
+  // thread; on an offline share or a spun-down disk the sync stat froze every window.
+  "main.cjs": 23,
   "managed-components.cjs": 46, "managed-external-services.cjs": 1, "mcp-connector-setup.cjs": 1, "original-ui.cjs": 1,
   // preload.cjs runs in the window's own process, not on Electron main: its one sendSync is the
   // window-settings copy loaded before the first screen reads localStorage (ui-settings-mirror, 0.8.173).

@@ -233,6 +233,8 @@ test("isolated Keysmith status, apply, and uninstall preserve hooks and unrelate
     pythonExecutable: process.platform === "win32" ? "python" : "python3",
     codexDir,
     expectedScriptSha256,
+    // It flushes the disk dozens of times; on a busy hard disk one step took over 90 s (2026-12-22).
+    timeoutMs: 300_000,
   });
   assert.equal(typeof keysmith.status, "function", "read-only status operation is missing");
   assert.equal(typeof keysmith.previewUninstall, "function", "uninstall preview is missing");

@@ -409,6 +409,12 @@ test("a switch to a partition outside the profile is refused", async () => {
   assert.equal(host.partition, BASE);
 });
 
+test("the app never turns CPA's sign-ins into Browser-tab accounts on its own", () => {
+  // Asked for on 2026-11-01. The 0.8.45 notes said so, but the commit reached its branch after the merge.
+  const main = fs.readFileSync(path.join(__dirname, "..", "electron", "main.cjs"), "utf8");
+  assert.doesNotMatch(main, /importOauthAccounts|syncBrowserAccountsFromCpa/);
+});
+
 test("CPA Codex sign-ins become accounts once each; a removed one stays removed", async (t) => {
   const dataRoot = tempRoot(t);
   const accounts = createBrowserAccounts({ dataRoot, profile: "production" });
