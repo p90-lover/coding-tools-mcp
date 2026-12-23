@@ -67,8 +67,13 @@ export function assertSource(root, sha, { clean = false, afterBuild = false } = 
   if (git(root, args)) throw new Error('The build checkout has uncommitted files; use a clean release worktree');
 }
 
-function pinnedModules(root) {
-  const modules = git(root, ['submodule', 'status', '--recursive']);
+/**
+ * The release's own submodules, as the workflow checks them out (`submodules: true`). Not recursive:
+ * agent-orchestrator names a private module Git is told never to fetch (`update = none`), which is
+ * always listed as missing. A nested module that is off its pin still makes assertSource's checkout dirty.
+ */
+export function pinnedModules(root) {
+  const modules = git(root, ['submodule', 'status']);
   if (modules.split(/\r?\n/).some(line => /^[+\-U]/.test(line))) {
     throw new Error('A submodule does not match the pinned release source');
   }
@@ -89,6 +94,20 @@ function childFolder(root, name) {
   const real = safeStorage(folder);
   if (path.relative(folder, real)) throw new Error(`Build directory must not redirect: ${folder}`);
   return real;
+}
+
+/**
+ * A throwaway Windows profile, laid out as Windows lays out a real one. Programs that ask Windows for
+ * these folders, rather than reading APPDATA, get USERPROFILE\AppData, or nothing when it is missing:
+ * Chrome then cannot tell a test's profile from its own default one, and refuses to be driven.
+ */
+export function windowsProfile(root) {
+  const profile = childFolder(root, 'profile');
+  const appData = childFolder(profile, 'AppData');
+  return {
+    HOME: profile, USERPROFILE: profile,
+    APPDATA: childFolder(appData, 'Roaming'), LOCALAPPDATA: childFolder(appData, 'Local'),
+  };
 }
 
 function ensureSpace(...dirs) {
@@ -210,14 +229,14 @@ async function buildRelease({ root, storage, source, version, pins, tunnelArchiv
     if (!process.env.RUSTUP_HOME) throw new Error('Set RUSTUP_HOME to the existing off-C Rust toolchain directory');
     const rustup = safeStorage(process.env.RUSTUP_HOME);
     const scratch = fs.mkdtempSync(path.join(scratchParent, 'windows-release-'));
-    const profile = childFolder(scratch, 'profile');
     const coreHome = childFolder(scratch, 'core-home');
     const launcherData = childFolder(scratch, 'launcher-data');
     const env = { ...process.env };
     const overrides = {
       SOURCE_SHA: source, TMPDIR: scratch, TMP: scratch, TEMP: scratch,
-      HOME: profile, USERPROFILE: profile,
-      APPDATA: childFolder(profile, 'roaming'), LOCALAPPDATA: childFolder(profile, 'local'),
+      // Scratch is inside the checkout: a test's folder that is no repository must not find this one.
+      GIT_CEILING_DIRECTORIES: scratch,
+      ...windowsProfile(scratch),
       NODE_COMPILE_CACHE: childFolder(cache, 'node-cache'),
       NPM_CONFIG_CACHE: childFolder(cache, 'npm-cache'), BUN_INSTALL_CACHE_DIR: childFolder(cache, 'bun-cache'),
       ELECTRON_CACHE: childFolder(cache, 'electron-cache'), ELECTRON_BUILDER_CACHE: childFolder(cache, 'electron-builder-cache'),

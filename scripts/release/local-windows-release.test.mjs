@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assertSource, runSteps, verifyWindowsArtifacts, windowsSteps, workflowPins } from './local-windows-release.mjs';
+import { assertSource, pinnedModules, runSteps, verifyWindowsArtifacts, windowsProfile, windowsSteps, workflowPins } from './local-windows-release.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const script = fileURLToPath(new URL('./local-windows-release.mjs', import.meta.url));
@@ -46,6 +46,37 @@ test('reads exact workflow inputs, rejecting duplicate or foreign download setti
   });
   assert.throws(() => workflowPins(pins.replace('  BUN_VERSION: 1.4.4', '  BUN_VERSION: 1.4.4\n  BUN_VERSION: 2.0.0')), /invalid BUN_VERSION/);
   assert.throws(() => workflowPins(pins.replace('github.com/openai', 'example.invalid/openai')), /invalid TUNNEL_RELEASE_URL/);
+});
+
+test('accepts a nested submodule Git is told not to fetch, and rejects a module off its pin or not fetched', t => {
+  const engine = checkout(t);
+  // As agent-orchestrator names private/ao-cloud: a pin Git never fetches, so nothing is cloned for it.
+  fs.writeFileSync(path.join(engine.root, '.gitmodules'), '[submodule "private/cloud"]\n\tpath = private/cloud\n\turl = https://example.invalid/cloud.git\n\tupdate = none\n');
+  engine.git('add', '.gitmodules');
+  engine.git('update-index', '--add', '--cacheinfo', `160000,${sha},private/cloud`);
+  const commit = (git, message) => git('-c', 'user.name=Test Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', message);
+  commit(engine.git, 'engine');
+  const { root, git } = checkout(t);
+  git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', engine.root.replaceAll('\\', '/'), 'engine');
+  commit(git, 'pin the engine');
+  assert.match(git('submodule', 'status', '--recursive'), new RegExp(`^-${sha} engine/private/cloud`, 'm'), 'the layout this is about');
+  assert.doesNotThrow(() => pinnedModules(root));
+  const inEngine = (...args) => execFileSync('git', args, { cwd: path.join(root, 'engine'), stdio: 'pipe', encoding: 'utf8' }).trim();
+  commit(inEngine, 'moved');
+  assert.throws(() => pinnedModules(root), /does not match the pinned release source/);
+  git('submodule', '--quiet', 'deinit', '--force', 'engine');
+  assert.throws(() => pinnedModules(root), /does not match the pinned release source/);
+});
+
+test('Windows itself finds the build profile folders, not only programs that read APPDATA', { skip: process.platform !== 'win32' }, t => {
+  const profile = windowsProfile(temporary(t));
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (name.toUpperCase() in profile) delete env[name];
+  // GetFolderPath asks Windows, as Chrome does, and answers with nothing when the folder is missing.
+  const command = "[Environment]::GetFolderPath('LocalApplicationData'); [Environment]::GetFolderPath('ApplicationData')";
+  const found = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { env: { ...env, ...profile }, encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/);
+  assert.deepEqual(found, [profile.LOCALAPPDATA, profile.APPDATA]);
 });
 
 test('the explicit plan prints the real local gates but does not run them', t => {

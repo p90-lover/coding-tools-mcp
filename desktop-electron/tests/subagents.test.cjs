@@ -1156,7 +1156,7 @@ test("a save the disk refuses is undone and reported", async () => {
 });
 
 test("a subagent still working when the app restarts comes back with it, and its chat can still read and resume it", async () => {
-  const dir = fs.mkdtempSync(path.join(__dirname, "..", "..", "subagents-restart-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-restart-"));
   const sessions = new Map();
   const sent = [];
   const harness = {
@@ -1189,7 +1189,7 @@ test("a subagent still working when the app restarts comes back with it, and its
 
 /** A subagent started, then the app restarted `awayMs` later; the second service is the app after its restart. */
 async function restartedSubagent(awayMs, afterRestart) {
-  const dir = fs.mkdtempSync(path.join(__dirname, "..", "..", "subagents-restart-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-restart-"));
   const sessions = new Map();
   const sent = [];
   let clock = 1_000_000;

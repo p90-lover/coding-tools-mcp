@@ -126,6 +126,8 @@ test("one click installs bundled instructions and verifies ownership without a f
   const host = createKeysmithManaged({
     scriptPath: path.join(__dirname, "../assets/keysmith/codex-instruct-v0.6.0.py"),
     pythonExecutable: process.platform === "win32" ? "python" : "python3", codexDir,
+    // It flushes the disk dozens of times; on a busy hard disk one step took over 90 s (2026-12-22).
+    timeoutMs: 300_000,
   });
   installKeysmithIpc({
     handle: (channel, fn) => handlers.set(channel, fn),
