@@ -8,6 +8,7 @@ use crate::platform::platform;
 use crate::settings::AppSettings;
 
 use super::model::{AppData, LegacyProfilesOnlyFile};
+use super::run_archive;
 use super::staged_write::{self, StagedFile};
 
 const LEGACY_PROFILES_FILE: &str = "profiles.json";
@@ -142,7 +143,7 @@ pub fn load_or_migrate() -> AppResult<AppData> {
     if path.exists() {
         return load_or_recover_at(&path, &app_root);
     }
-    if let Some(mut data) = latest_valid_backup(&app_root)? {
+    if let Some(mut data) = latest_valid_backup(&path, &app_root)? {
         suspend_recovered_permissions(&mut data);
         write_data_at(&path, &app_root, &data)?;
         return Ok(data);
@@ -182,11 +183,13 @@ fn app_root_for(path: &Path) -> AppResult<PathBuf> {
 }
 
 fn load_or_recover_at(path: &Path, app_root: &Path) -> AppResult<AppData> {
-    match read_valid_data(path) {
+    match read_valid_data(path, path) {
         Ok(data) => Ok(data),
+        // The file is fine and its older runs only cannot be read just now: nothing to recover.
+        Err(error @ AppError::Io(_)) if parses(path) => Err(error),
         Err(error) => {
             preserve_corrupt_file(path, app_root)?;
-            let Some(mut data) = latest_valid_backup(app_root)? else {
+            let Some(mut data) = latest_valid_backup(path, app_root)? else {
                 return Err(AppError::Message(format!(
                     "profile data is invalid and no valid backup is available: {error}"
                 )));
@@ -198,9 +201,19 @@ fn load_or_recover_at(path: &Path, app_root: &Path) -> AppResult<AppData> {
     }
 }
 
-fn read_valid_data(path: &Path) -> AppResult<AppData> {
-    let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(AppError::from)
+fn parses(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|raw| serde_json::from_str::<AppData>(&raw).is_ok())
+}
+
+/// Reads `file`, the data file at `path` or a backup of it. Both name their older runs in the
+/// data file's own folder (see run_archive).
+pub(super) fn read_valid_data(file: &Path, path: &Path) -> AppResult<AppData> {
+    let raw = fs::read_to_string(file)?;
+    let mut data: AppData = serde_json::from_str(&raw)?;
+    if let Some(dir) = path.parent() {
+        run_archive::restore(dir, &raw, &mut data)?;
+    }
+    Ok(data)
 }
 
 /// Writes this process made to each data file. File times can be as coarse as a clock tick, so
@@ -238,7 +251,7 @@ fn profile_io(stage: &str, error: std::io::Error) -> AppError {
 /// Saves `data` as the data file at `path`. After a failed save the next ones wait, doubling up
 /// to five minutes (see staged_write): a save that waits stages nothing and fails at once, and
 /// the failure is reported once, not on every retry.
-fn write_data_at(path: &Path, app_root: &Path, data: &AppData) -> AppResult<()> {
+pub(super) fn write_data_at(path: &Path, app_root: &Path, data: &AppData) -> AppResult<()> {
     if let Some(paused) = staged_write::paused(path) {
         return Err(AppError::Io(paused));
     }
@@ -272,19 +285,22 @@ fn install_data_at(path: &Path, app_root: &Path, data: &AppData) -> AppResult<()
     fs::create_dir_all(parent).map_err(|error| profile_io("data directory", error))?;
     let temp_dir = staged_write::staged_dir(app_root);
     fs::create_dir_all(&temp_dir).map_err(|error| profile_io("temporary directory", error))?;
-    let text = serde_json::to_string_pretty(data)?;
+    let plan = run_archive::plan(path, data)?;
     // From here every early return drops `staged`, which removes the copy: on 2026-11-28 each
     // failed save left its full copy (21 MB) here, until the drive was full.
-    let staged = stage_data_file(&temp_dir, &text)?;
+    let staged = stage_data_file(&temp_dir, &plan.text)?;
+    let kept = app_root.join("Trash").join("data-corruption");
+    plan.keep_original(path, &kept)?;
+    plan.write_runs(&kept)?;
 
     let previous_backup = if path.exists() {
-        Some(move_to_trash(
-            path,
-            app_root,
-            "data-backups",
-            "profiles",
-            "json",
-        )?)
+        match move_to_trash(path, app_root, "data-backups", "profiles", "json") {
+            Ok(backup) => Some(backup),
+            Err(error) => {
+                plan.undo_runs();
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -298,9 +314,11 @@ fn install_data_at(path: &Path, app_root: &Path, data: &AppData) -> AppResult<()
                 }
             }
         }
+        plan.undo_runs();
         return Err(error);
     }
     staged.installed();
+    plan.committed();
     // The installed inode already has the staged file's restricted permissions.
     // Backup maintenance cannot undo this commit or discard its caller's result.
     match copy_valid_backup(path, app_root) {
@@ -455,7 +473,7 @@ fn move_to_trash(
     Ok(target)
 }
 
-fn latest_valid_backup(app_root: &Path) -> AppResult<Option<AppData>> {
+fn latest_valid_backup(path: &Path, app_root: &Path) -> AppResult<Option<AppData>> {
     let dir = app_root.join("Trash").join("data-backups");
     if !dir.exists() {
         return Ok(None);
@@ -471,7 +489,7 @@ fn latest_valid_backup(app_root: &Path) -> AppResult<Option<AppData>> {
             .unwrap_or(UNIX_EPOCH)
     });
     for entry in entries.into_iter().rev() {
-        if let Ok(data) = read_valid_data(&entry.path()) {
+        if let Ok(data) = read_valid_data(&entry.path(), path) {
             return Ok(Some(data));
         }
     }
@@ -578,7 +596,10 @@ mod tests {
         after.last_workspace_id = "after".into();
         with_failed_valid_backup(|| write_data_at(&path, root.path(), &after))
             .expect("installing the primary commits the write");
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "after");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "after"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -697,7 +718,7 @@ mod tests {
             assert_eq!(context.for_request().unwrap().policy_revision, 0);
             assert!(initial.policy_execution_guard().is_ok());
             assert_eq!(
-                read_valid_data(&path).unwrap().profiles[0]
+                read_valid_data(&path, &path).unwrap().profiles[0]
                     .runtime
                     .permission_mode,
                 "workspace-write"
@@ -710,7 +731,7 @@ mod tests {
             })
             .expect("a committed primary must publish its policy");
             assert_eq!(
-                read_valid_data(&path).unwrap().profiles[0]
+                read_valid_data(&path, &path).unwrap().profiles[0]
                     .runtime
                     .permission_mode,
                 "read-only"
@@ -794,10 +815,48 @@ mod tests {
             .to_string()
             .contains("Profile persistence (install data file)"));
         assert_eq!(staged_copies(root.path()), Vec::<PathBuf>::new());
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "before");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "before"
+        );
         // Moved back, not copied: a failed save adds no full copy anywhere.
         assert_eq!(file_count(&backups), backup_count);
         staged_write::record_success(&path);
+    }
+
+    #[test]
+    fn a_refused_save_takes_back_the_runs_it_moved_out() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data/profiles.json");
+        let archives = || {
+            fs::read_dir(root.path().join("data"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "jsonl"))
+                .map(|entry| entry.metadata().unwrap().len())
+                .collect::<Vec<_>>()
+        };
+        let mut data = saved("before");
+        write_data_at(&path, root.path(), &data).unwrap();
+        data.ao_runs = (0..100).map(run_archive::tests::run).collect();
+        for stage in ["archive previous data", "install data file"] {
+            with_refused_rename(stage, || write_data_at(&path, root.path(), &data)).unwrap_err();
+            assert!(archives().is_empty(), "{stage}");
+            assert!(read_valid_data(&path, &path).unwrap().ao_runs.is_empty());
+            staged_write::record_success(&path);
+        }
+        write_data_at(&path, root.path(), &data).unwrap();
+        let length = archives();
+        data.ao_runs[3].revision = 9;
+        with_refused_rename("install data file", || {
+            write_data_at(&path, root.path(), &data)
+        })
+        .unwrap_err();
+        assert_eq!(archives(), length);
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().ao_runs[3].revision,
+            0
+        );
     }
 
     #[test]
@@ -815,7 +874,10 @@ mod tests {
             .to_string()
             .contains("Profile persistence (archive previous data)"));
         assert_eq!(staged_copies(root.path()), Vec::<PathBuf>::new());
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "before");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "before"
+        );
         assert_eq!(file_count(&backups), backup_count);
         staged_write::record_success(&path);
     }
@@ -867,7 +929,10 @@ mod tests {
         // Once the wait ran out a save tries again, and one that works ends the backoff.
         staged_write::expire_wait(&path);
         write_data_at(&path, root.path(), &saved("after")).unwrap();
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "after");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "after"
+        );
         assert_eq!(staged_copies(root.path()), Vec::<PathBuf>::new());
         assert!(staged_write::paused(&path).is_none());
         write_data_at(&path, root.path(), &saved("again")).unwrap();
@@ -908,10 +973,16 @@ mod tests {
             .to_string()
             .contains("(paused)"));
         drop(holder);
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "before");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "before"
+        );
         staged_write::expire_wait(&path);
         write_data_at(&path, root.path(), &saved("after")).unwrap();
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "after");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "after"
+        );
         assert_eq!(staged_copies(root.path()), Vec::<PathBuf>::new());
     }
 
@@ -954,7 +1025,10 @@ mod tests {
         second.last_workspace_id = "second".into();
         write_data_at(&path, root.path(), &second).expect("second write");
 
-        assert_eq!(read_valid_data(&path).unwrap().last_workspace_id, "second");
+        assert_eq!(
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
+            "second"
+        );
         let backup_count = fs::read_dir(root.path().join("Trash/data-backups"))
             .expect("backups")
             .filter_map(Result::ok)
@@ -981,7 +1055,9 @@ mod tests {
             .filter_map(Result::ok)
             .count();
         assert_eq!(kept, KEPT_BACKUPS);
-        let latest = latest_valid_backup(root.path()).unwrap().expect("a backup");
+        let latest = latest_valid_backup(&path, root.path())
+            .unwrap()
+            .expect("a backup");
         assert_eq!(
             latest.last_workspace_id,
             format!("write-{}", KEPT_BACKUPS + 14)
@@ -1002,7 +1078,7 @@ mod tests {
         let recovered = load_or_recover_at(&path, root.path()).expect("recover");
         assert_eq!(recovered.last_workspace_id, "recover-me");
         assert_eq!(
-            read_valid_data(&path).unwrap().last_workspace_id,
+            read_valid_data(&path, &path).unwrap().last_workspace_id,
             "recover-me"
         );
         assert!(fs::read_dir(root.path().join("Trash/data-corruption"))

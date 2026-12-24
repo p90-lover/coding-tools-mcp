@@ -38,12 +38,14 @@ import {
   CHATGPT_WEB_LUNA_BACKEND_MODEL,
   isChatGptWebModelSlug,
   requireChatGptWebModelRoute,
+  resolveChatGptWebContextLimits,
   type ChatGptWebModelRoute,
 } from "./chatgpt-web-models";
 import { forwardNativeCodexRequest, type NativeFetch, type NativeImageEndpoint } from "./native-passthrough";
 import { fetchNativeCodex } from "./native-network";
 import {
   buildCompactV1Output,
+  compactRetainedTokenBudget,
   COMPACT_PROMPT,
   decodeCompactionSummary,
   extractCompactUserMessages,
@@ -842,13 +844,16 @@ export async function responseRequest(
     // previous checkpoint, but must not substitute its recovered delegation here.
     // A child can have only parent instructions and contextual user items. Use the canonical
     // instruction classifier: retained user-role content need not contain a human source.
-    const v1Source = findChatGptCompactionSourceRevision({
+    const userMessages = extractCompactUserMessages(body.input);
+    // Codex's own compaction keeps its full budget; this bridge keeps less for the smallest modes.
+    const budgets = new Set([compactRetainedTokenBudget(Infinity), retainedTokensForRoute(route, config)]);
+    const v1Sources = [...budgets].flatMap(budget => findChatGptCompactionSourceRevision({
       ...parsed,
-      _rawBody: { ...body, input: buildCompactV1Output(extractCompactUserMessages(body.input), summary) },
-    }, { recoverCheckpoint: false });
+      _rawBody: { ...body, input: buildCompactV1Output(userMessages, summary, undefined, budget) },
+    }, { recoverCheckpoint: false }) ?? []);
     // App-created v2 chats can consist only of a synthetic delegation. The v1 user-only
     // representation has no task revision in that case; it must not invalidate the v2 source.
-    rememberCompactionContinuation(parsed, identity, v1Source ? [source, v1Source] : [source], summary);
+    rememberCompactionContinuation(parsed, identity, [source, ...v1Sources], summary);
   };
   if (compaction && route.backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL && !config.experimentalBiggerContext) {
     return formatErrorResponse(
@@ -966,6 +971,13 @@ export async function responseRequest(
   return Response.json(json);
 }
 
+function retainedTokensForRoute(route: ChatGptWebModelRoute, config: AppConfig): number {
+  return compactRetainedTokenBudget(resolveChatGptWebContextLimits(
+    route.backendModel, route.adapterEffort, config,
+    route.interactionMode === "automatic" ? route.modelFamily : undefined,
+  ).autoCompactTokenLimit);
+}
+
 export async function compactRequest(
   req: Request,
   config: AppConfig,
@@ -1065,7 +1077,9 @@ export async function compactRequest(
   if (!summary?.trim()) {
     return formatErrorResponse(502, "invalid_response_error", "Compaction turn produced an empty summary");
   }
-  return Response.json({ output: buildCompactV1Output(extractCompactUserMessages(input), summary) });
+  return Response.json({
+    output: buildCompactV1Output(extractCompactUserMessages(input), summary, undefined, retainedTokensForRoute(route, config)),
+  });
 }
 
 export function startServer(

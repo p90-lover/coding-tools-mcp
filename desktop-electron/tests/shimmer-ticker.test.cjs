@@ -61,7 +61,7 @@ test("shimmer ticker pauses shimmers and steps them on one 30 Hz clock", () => {
   assert.deepEqual(shimmers.map((shimmer) => shimmer.currentTime), [1033, 1033]);
 });
 
-test("pulsing dots and spinners are stepped 10 times a second on the same clock; a shimmer raises it to 30", () => {
+test("pulsing dots and spinners are stepped 10 times a second on the same clock, also while a shimmer runs it at 30", () => {
   // Live 2026-11-13: ~90 running pulses and spinners kept the GPU process at a core on a 157 Hz screen
   // (99% of a core with them running, 33% paused), while the window was shown.
   const { install, doc, timers, element, animation, start } = setup();
@@ -79,13 +79,23 @@ test("pulsing dots and spinners are stepped 10 times a second on the same clock;
     assert.equal(looping.playState, "paused", `${name} is stepped too`);
   }
   const shimmerHost = element();
-  animation("cx-shimmer", shimmerHost);
+  const shimmer = animation("cx-shimmer", shimmerHost);
   start("cx-shimmer", shimmerHost);
   assert.equal(timers.size, 1, "one clock");
   assert.ok(Math.abs([...timers.values()][0].ms - 1000 / 30) < 0.01, "a shimmer needs 30");
-  doc.timeline.currentTime = 1033;
-  [...timers.values()][0].fn();
-  assert.equal(pulse.currentTime, 1033, "marks ride the shimmer's clock");
+  // Live 2026-12-24: the marks moved with every shimmer step, three times too often.
+  const moves = [];
+  for (let step = 1; step <= 6; step += 1) {
+    doc.timeline.currentTime = 1000 + step * 33;
+    [...timers.values()][0].fn();
+    moves.push([shimmer.currentTime, pulse.currentTime, spin.currentTime]);
+  }
+  assert.deepEqual(moves, [[1033, 1000, 1000], [1066, 1000, 1000], [1099, 1099, 1099],
+    [1132, 1099, 1099], [1165, 1099, 1099], [1198, 1198, 1198]]);
+  const late = element(), lateMark = animation("cx-pulse", late);
+  doc.timeline.currentTime = 1210;
+  start("cx-pulse", late);
+  assert.deepEqual([lateMark.playState, lateMark.currentTime, pulse.currentTime], ["paused", 1210, 1210], "a new mark joins in phase");
   shimmerHost.isConnected = false;
   [...timers.values()][0].fn();
   assert.equal(timers.size, 1);
@@ -93,7 +103,7 @@ test("pulsing dots and spinners are stepped 10 times a second on the same clock;
   doc.hidden = true;
   doc.timeline.currentTime = 9000;
   [...timers.values()][0].fn();
-  assert.equal(pulse.currentTime, 1033, "a hidden window does not step its marks");
+  assert.equal(pulse.currentTime, 1210, "a hidden window does not step its marks");
 });
 
 test("the napping pet's z's and chimney smoke are stepped like the status marks, not left at the screen's refresh", () => {

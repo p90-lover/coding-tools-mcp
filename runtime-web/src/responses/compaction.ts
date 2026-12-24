@@ -92,6 +92,16 @@ export function compactionItemToText(encryptedContent: string | undefined): stri
 /** codex-rs compact.rs COMPACT_USER_MESSAGE_MAX_TOKENS = 20k tokens. */
 const COMPACT_V1_RETAINED_TOKEN_BUDGET = 20_000;
 
+/**
+ * How much user text to keep for a model that compacts at `autoCompactTokenLimit`.
+ *
+ * The smallest ChatGPT modes compact below 28k tokens. Keeping the full 20k there leaves the next
+ * turn over the limit again once the fixed instructions are added, so keep at most half of it.
+ */
+export function compactRetainedTokenBudget(autoCompactTokenLimit: number): number {
+  return Math.min(COMPACT_V1_RETAINED_TOKEN_BUDGET, Math.floor(autoCompactTokenLimit / 2));
+}
+
 type CompactMessageItem = Record<string, unknown>;
 
 interface CompactContentBlock extends Record<string, unknown> {
@@ -180,7 +190,7 @@ function imageBlock(block: CompactContentBlock): boolean {
 /**
  * Build the v1 compact replacement history.
  *
- * Text follows Codex's 20k-token retained-user-message budget. Image history is independently
+ * Text follows Codex's 20k-token retained-user-message budget unless a smaller one is given. Image history is independently
  * bounded to ChatGPT's ten-attachment limit, newest first. This prevents an old image corpus from
  * immediately refilling Codex's context window after a successful compact while still preserving
  * the visual context the browser model can actually receive.
@@ -189,9 +199,10 @@ export function buildCompactV1Output(
   userMessages: CompactMessageItem[],
   summary: string,
   maxImages = 10,
+  retainedTokenBudget = COMPACT_V1_RETAINED_TOKEN_BUDGET,
 ): CompactMessageItem[] {
   const selected: CompactMessageItem[] = [];
-  let remaining = COMPACT_V1_RETAINED_TOKEN_BUDGET;
+  let remaining = retainedTokenBudget;
   let retainedImages = 0;
   for (let i = userMessages.length - 1; i >= 0 && (remaining > 0 || retainedImages < maxImages); i--) {
     const message = structuredClone(userMessages[i]!);
