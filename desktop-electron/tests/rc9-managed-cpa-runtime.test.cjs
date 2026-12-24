@@ -133,14 +133,14 @@ test("CPA is the fifth app-managed component and external service", () => {
   assert.match(surface, /Start CPA \/ CLIProxyAPI/);
 });
 
-test("CPA uses checksum-pinned official v8.0.63 binaries on every supported desktop platform", () => {
+test("CPA uses checksum-pinned official v8.1.35 binaries on every supported desktop platform", () => {
   const manifestPath = requireFile("desktop-electron/vendor/managed-components/cpa.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
   assert.equal(manifest.id, "cpa");
   assert.equal(manifest.name, "CPA / CLIProxyAPI");
   assert.equal(manifest.repository, "router-for-me/CLIProxyAPI");
-  assert.equal(manifest.version, "8.0.63");
+  assert.equal(manifest.version, "8.1.35");
   assert.equal(manifest.strategy, "release-binary");
   assert.equal(manifest.loopbackOnly, true);
   assert.equal(manifest.health.endpoint, "http://127.0.0.1:8317/v1/models");
@@ -148,16 +148,16 @@ test("CPA uses checksum-pinned official v8.0.63 binaries on every supported desk
 
   const expected = {
     win32: {
-      x64: ["CLIProxyAPI_8.0.63_windows_amd64.zip", "5d8c7a093580c25cace076344dd650c9318ecb9990d9e2147bcee0c515a24b2a"],
-      arm64: ["CLIProxyAPI_8.0.63_windows_aarch64.zip", "074f6e2372f40e25b8a36a5629a108ad94f33d2c7474bf90d47c666a1dc56f48"],
+      x64: ["CLIProxyAPI_8.1.35_windows_amd64.zip", "1c80c1057e6a2819e9c49e95d8dfcaa0d3e7af072d3b14217ee5217b18e6a4c5"],
+      arm64: ["CLIProxyAPI_8.1.35_windows_aarch64.zip", "03912e23ec70f1ece50d4dd425ac587d136bf3427b1f28c6cb6c2eef6d70b8a3"],
     },
     linux: {
-      x64: ["CLIProxyAPI_8.0.63_linux_amd64.tar.gz", "bce20e7eb3f985f9f03b72be21d99f0427c25247248d4e614493ed57ce71e9e5"],
-      arm64: ["CLIProxyAPI_8.0.63_linux_aarch64.tar.gz", "f32091a2281be9170861ec81bb70f3541b5c1c8659f10baa70d015e1c1a93aed"],
+      x64: ["CLIProxyAPI_8.1.35_linux_amd64.tar.gz", "9dfbfa57a837fbb444a4ade0ac8a654329456fd04bd3c93800aa67b480f9dbaf"],
+      arm64: ["CLIProxyAPI_8.1.35_linux_aarch64.tar.gz", "060890f2d3019e700d6ca5cfa3d01eb1f48f1f918614f1c71263b47619651f90"],
     },
     darwin: {
-      x64: ["CLIProxyAPI_8.0.63_darwin_amd64.tar.gz", "1dd6eb617e3be3a34b3395c8fa6b57e71ea298c7816eadd4e6ce0f025d1234d5"],
-      arm64: ["CLIProxyAPI_8.0.63_darwin_aarch64.tar.gz", "1336299530082d655fbdfdae866836d070aeec9379a77ef1c5cc25c432b6653a"],
+      x64: ["CLIProxyAPI_8.1.35_darwin_amd64.tar.gz", "199054591ebba64c36c910b19a25f22cb6cec65acd9fece32b135c345f95dd69"],
+      arm64: ["CLIProxyAPI_8.1.35_darwin_aarch64.tar.gz", "0e5ecd8c327bdc2a29509b960d204d82ac0833ddef24e3e09dec38dcb0ad9671"],
     },
   };
 
@@ -168,7 +168,7 @@ test("CPA uses checksum-pinned official v8.0.63 binaries on every supported desk
       assert.equal(asset?.sha256, sha256, `${platform}/${architecture} SHA-256`);
       assert.equal(
         asset?.url,
-        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.0.63/${fileName}`,
+        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/${fileName}`,
         `${platform}/${architecture} URL`,
       );
     }

@@ -54,15 +54,15 @@
     "verify": "bun run scripts/verify.ts"
   },
   "dependencies": {
-    "@mixmark-io/domino": "2.2.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@mixmark-io/domino": "2.3.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
-    "fflate": "^0.8.3",
-    "playwright-core": "^1.64.1",
+    "fflate": "^0.8.4",
+    "playwright-core": "^1.66.1",
     "tiktoken": "1.0.22",
     "toml-eslint-parser": "1.0.3",
-    "turndown": "7.2.4",
+    "turndown": "7.2.5",
     "turndown-plugin-gfm": "1.0.2",
     "zod": "4.6.7"
   },
@@ -75,10 +75,11 @@
     "bun": "1.4.4"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
     "@hono/node-server": "2.1.6",
     "body-parser": "2.4.0",
     "fast-uri": "3.1.9",
-    "hono": "4.13.16",
+    "hono": "4.13.27",
     "ip-address": "10.7.5",
     "proxy-addr": "2.0.8",
     "qs": "6.17.1",

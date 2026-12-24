@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { estimateTokens } from "../src/lib/token-estimate";
 import {
   buildCompactV1Output,
+  compactRetainedTokenBudget,
   extractCompactUserMessages,
   isReadableCompactionSummaryText,
   SUMMARY_PREFIX,
@@ -90,6 +91,18 @@ test("v1 compaction bounds dense retained text by tokens and preserves the lates
   expect(retained).toMatchObject({ id: "dense-user", metadata: { source: "latest" } });
   expect(input.content[0]!.text).toBe(text);
   expect((output.at(-1)!.content as Array<{ text: string }>)[0]!.text).toBe(`${SUMMARY_PREFIX}\ncheckpoint`);
+});
+
+test("v1 compaction keeps less user text for models that compact early", () => {
+  expect(compactRetainedTokenBudget(27_183)).toBe(13_591);
+  expect(compactRetainedTokenBudget(40_000)).toBe(20_000);
+  expect(compactRetainedTokenBudget(1_000_000)).toBe(20_000);
+  const text = "word ".repeat(30_000);
+  const output = buildCompactV1Output([{ type: "message", role: "user", content: text }], "checkpoint", undefined, 13_591);
+  const kept = (output[0]!.content as Array<{ text: string }>)[0]!.text;
+  expect(text.endsWith(kept)).toBe(true);
+  expect(estimateTokens(kept)).toBeLessThanOrEqual(13_591);
+  expect(estimateTokens(kept)).toBeGreaterThan(13_000);
 });
 
 test("v1 compaction keeps long text that fits the retained token budget", () => {
