@@ -189,6 +189,11 @@ function createProviderExecutionPlan(snapshot, input = {}, catalog = PROVIDER_EX
     );
   }
 
+  // Without a provider hint an unknown account otherwise becomes an unrestricted search.
+  if (requestedAccountId && !requestedAccount && !explicitProviderId && !allowFallback) {
+    throw new Error(`Requested account ${requestedAccountId} is unavailable and fallback is disabled`);
+  }
+
   const requestedProviderId = explicitProviderId ?? requestedAccount?.providerId ?? null;
   if (requestedProviderId && !providers.some((provider) => provider.id === requestedProviderId)) {
     throw new Error(`Provider ${requestedProviderId} is not enabled for ${workload}`);

@@ -17,6 +17,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -225,42 +226,144 @@ fn put_back(mut runs: Vec<Run>, data: &mut AppData) {
     data.ao_runs = runs;
 }
 
-/// The newest archive in `dir`, for a `profiles.json` that names none: an older version of the
-/// app saved it (it keeps only what it knows), or its archive was missing for a while.
-fn unnamed_archive(dir: &Path) -> Option<Marker> {
-    let mut archives: Vec<_> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let marker = Marker {
-                file: entry.file_name().into_string().ok()?,
-                bytes: 0,
-                commit: String::new(),
-            };
-            archive_path(dir, &marker).ok()?;
-            Some((entry.metadata().ok()?.modified().ok()?, marker))
+/// A pre-migration backup is already a complete snapshot. Only a live profile written
+/// by an older app may need its archive reattached. A marker-bearing backup must
+/// identify it by the SAME ordered prefix of live (unarchived) runs, not by mtime.
+#[derive(Serialize, Deserialize)]
+struct RunId {
+    id: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Anchor {
+    #[serde(default)]
+    ao_runs_archive: Option<Marker>,
+    #[serde(default)]
+    ao_runs: Vec<RunId>,
+}
+const LEGACY_ANCHOR: &str = "ao-run-recovery-anchor.json";
+
+fn match_anchor(raw: &[u8], dir: &Path, live: &[Run]) -> AppResult<Option<Vec<Run>>> {
+    let Ok(Anchor {
+        ao_runs_archive: Some(marker),
+        ao_runs: tail,
+    }) = serde_json::from_slice(raw)
+    else {
+        return Ok(None);
+    };
+    if tail.is_empty()
+        || tail.len() > live.len()
+        || !tail.iter().zip(live).all(|(a, b)| a.id == b.id)
+    {
+        return Ok(None);
+    }
+    match read(dir, &marker) {
+        Ok((runs, _)) => Ok(Some(runs)),
+        Err(e) if is_lost(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+// Kept outside rotating profile backups so using an older app for more than forty
+// saves does not lose the recovery clue. This is a post-commit hint, not a source
+// of profile data; it contains only the committed marker and IDs, never messages.
+fn save_anchor(dir: &Path, text: &str) -> AppResult<()> {
+    let anchor: Anchor = serde_json::from_str(text)?;
+    if anchor.ao_runs_archive.is_none() || anchor.ao_runs.is_empty() {
+        return Ok(());
+    }
+    let tmp = dir.join(format!(
+        ".ao-run-anchor-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| -> AppResult<()> {
+        serde_json::to_writer(&mut file, &anchor)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dir.join(LEGACY_ANCHOR))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn legacy_runs(dir: &Path, live: &[Run]) -> AppResult<Option<Vec<Run>>> {
+    if live.is_empty()
+        || !fs::read_dir(dir)?.filter_map(Result::ok).any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(FILE_PREFIX) && name.ends_with(".jsonl")
         })
-        .collect();
-    archives.sort_by_key(|archive| std::cmp::Reverse(archive.0));
-    archives.into_iter().find_map(|(_, marker)| {
-        let bytes = read_bytes(&dir.join(&marker.file), u64::MAX).ok()?;
-        // Up to the last commit line; what follows it was never finished.
-        let (mut end, mut commit) = (0, None);
-        let mut at = 0;
-        for raw in bytes.split_inclusive(|byte| *byte == b'\n') {
-            at += raw.len() as u64;
-            if raw.starts_with(b"{\"commit\"") {
-                if let Ok(Line::Commit(id)) = serde_json::from_slice::<Line>(raw) {
-                    (end, commit) = (at, Some(id));
-                }
+    {
+        return Ok(None);
+    }
+    match fs::read(dir.join(LEGACY_ANCHOR)) {
+        Ok(raw) => {
+            if let Some(runs) = match_anchor(&raw, dir, live)? {
+                return Ok(Some(runs));
             }
         }
-        Some(Marker {
-            bytes: end,
-            commit: commit?,
-            ..marker
-        })
-    })
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let Some(root) = dir.parent() else {
+        return Ok(None);
+    };
+    let listing = match fs::read_dir(root.join("Trash/data-backups")) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut backups: Vec<_> = listing
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    backups.sort_by(|a, b| b.cmp(a));
+    for (_, path) in backups {
+        let raw = fs::read(path)?;
+        if let Some(runs) = match_anchor(&raw, dir, live)? {
+            return Ok(Some(runs));
+        }
+    }
+    Ok(None)
+}
+
+// A healthy refresh does no archive I/O. If a degraded read returned only its live
+// suffix, the metadata of THAT archive is also relevant to the profile's cache key.
+type ArchiveStat = (u64, Option<SystemTime>);
+type MissingMap = HashMap<PathBuf, (PathBuf, Option<ArchiveStat>)>;
+static DEGRADED: Mutex<Option<MissingMap>> = Mutex::new(None);
+fn archive_stat(path: &Path) -> Option<ArchiveStat> {
+    fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+fn degraded(dir: &Path, marker: Option<&Marker>) {
+    let mut slot = DEGRADED.lock().unwrap_or_else(|p| p.into_inner());
+    let entries = slot.get_or_insert_with(HashMap::new);
+    if let Some(path) = marker.and_then(|m| archive_path(dir, m).ok()) {
+        let stat = archive_stat(&path);
+        entries.insert(dir.to_path_buf(), (path, stat));
+    } else {
+        entries.remove(dir);
+    }
+}
+pub(super) fn deferred_changed(dir: &Path) -> bool {
+    let item = DEGRADED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(dir))
+        .cloned();
+    item.is_some_and(|(path, old)| archive_stat(&path) != old)
 }
 
 /// Puts the archived runs back in front of the ones in `data`, which was parsed from `text`.
@@ -268,10 +371,13 @@ fn unnamed_archive(dir: &Path) -> Option<Marker> {
 /// A lost archive must not cost the settings and chats that are fine, so then the newest runs
 /// stay and the archive file is left as it is. One that only cannot be read just now is an error:
 /// going on without it would save a list of chats with the older ones missing.
-pub(super) fn restore(dir: &Path, text: &str, data: &mut AppData) -> AppResult<()> {
+pub(super) fn restore(dir: &Path, text: &str, data: &mut AppData, live: bool) -> AppResult<()> {
     let Some(marker) = serde_json::from_str::<MarkerOnly>(text)?.ao_runs_archive else {
-        if let Some((runs, _)) = unnamed_archive(dir).and_then(|marker| read(dir, &marker).ok()) {
-            put_back(runs, data);
+        if live {
+            if let Some(runs) = legacy_runs(dir, &data.ao_runs)? {
+                put_back(runs, data);
+            }
+            degraded(dir, None);
         }
         return Ok(());
     };
@@ -279,11 +385,18 @@ pub(super) fn restore(dir: &Path, text: &str, data: &mut AppData) -> AppResult<(
         Ok((runs, contents)) => {
             put_back(runs, data);
             remember(dir, contents);
+            if live {
+                degraded(dir, None);
+            }
         }
-        Err(error) if is_lost(&error) => eprintln!(
-            "Older chat history could not be read ({error}). Its file {} was left untouched",
-            marker.file
-        ),
+        Err(error) if live && is_lost(&error) => {
+            degraded(dir, Some(&marker));
+            eprintln!(
+                "Older chat history could not be read ({error}). Its file {} was left untouched",
+                marker.file
+            );
+        }
+        // A partial backup is not a valid restore candidate. Its caller can try the next.
         Err(error) => return Err(error),
     }
     Ok(())
@@ -292,6 +405,7 @@ pub(super) fn restore(dir: &Path, text: &str, data: &mut AppData) -> AppResult<(
 /// One save's part of the work: the text of `profiles.json`, and what to append first.
 pub(super) struct Plan {
     pub(super) text: String,
+    has_archive: bool,
     append: Option<Append>,
 }
 
@@ -304,11 +418,16 @@ struct Append {
     contents: Contents,
 }
 
+fn try_current_marker(path: &Path) -> AppResult<Option<Marker>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str::<MarkerOnly>(&text)?.ao_runs_archive),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+#[cfg(test)]
 fn current_marker(path: &Path) -> Option<Marker> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<MarkerOnly>(&text)
-        .ok()?
-        .ao_runs_archive
+    try_current_marker(path).ok().flatten()
 }
 
 /// Decides what saving `data` as `path` writes. Nothing is written here.
@@ -317,22 +436,40 @@ pub(super) fn plan(path: &Path, data: &AppData) -> AppResult<Plan> {
         .parent()
         .ok_or_else(|| fail("the data folder is unknown"))?;
     let runs = &data.ao_runs;
-    let distinct: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
-    if distinct.len() != runs.len() {
-        // Lines replace each other by run id, so runs sharing one stay in the main file.
-        return whole(data);
-    }
-    let before = match current_marker(path) {
-        Some(marker) => match known(dir, &marker) {
+    let before = match try_current_marker(path)? {
+        Some(marker) => match known(dir, &marker).filter(|c| {
+            // A prior successful read is not evidence that its file still exists, nor
+            // that this caller was given the complete list rather than just the suffix.
+            let exact_prefix = c.runs.len() <= runs.len()
+                && c.runs.iter().zip(runs).all(|((id, _), r)| *id == r.id);
+            exact_prefix
+                && archive_path(dir, &marker)
+                    .ok()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .is_some_and(|md| md.len() >= marker.bytes)
+        }) {
             Some(contents) => Some(contents),
             None => match read(dir, &marker) {
                 Ok((_, contents)) => Some(contents),
-                Err(error) if is_lost(&error) => None,
+                Err(error) if is_lost(&error) => {
+                    // Keep the old marker. New runs stay inline, even past MOVE_AT;
+                    // replacing it with a fresh marker would orphan the missing history.
+                    return Ok(Plan {
+                        text: text_of(data, 0, &marker)?,
+                        has_archive: true,
+                        append: None,
+                    });
+                }
                 Err(error) => return Err(error),
             },
         },
         None => None,
     };
+    let distinct: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    if distinct.len() != runs.len() {
+        // Lines replace each other by run id, so runs sharing one stay in the main file.
+        return whole(data);
+    }
     // The archive continues only while its runs are still the oldest ones, in the same order.
     let before = before.filter(|contents| {
         contents.runs.len() <= runs.len()
@@ -370,10 +507,17 @@ pub(super) fn plan(path: &Path, data: &AppData) -> AppResult<Plan> {
     if let Some(known) = continued.as_ref().filter(|_| changed.is_empty()) {
         return Ok(Plan {
             text: text_of(data, split, &known.marker)?,
+            has_archive: true,
             append: None,
         });
     }
 
+    // A backup restored to an earlier marker may have *other valid backups* that
+    // name the suffix. Never truncate or rewrite that generation: fork the new save.
+    let continued = match continued {
+        Some(c) if fs::metadata(archive_path(dir, &c.marker)?)?.len() != c.marker.bytes => None,
+        other => other,
+    };
     let commit = uuid::Uuid::new_v4().simple().to_string();
     let (file, from, mut lines) = match continued {
         Some(known) => (known.marker.file, known.marker.bytes, changed),
@@ -394,6 +538,7 @@ pub(super) fn plan(path: &Path, data: &AppData) -> AppResult<Plan> {
     };
     Ok(Plan {
         text: text_of(data, split, &marker)?,
+        has_archive: true,
         append: Some(Append {
             path: archive_path(dir, &marker)?,
             dir: dir.to_path_buf(),
@@ -410,6 +555,7 @@ pub(super) fn plan(path: &Path, data: &AppData) -> AppResult<Plan> {
 fn whole(data: &AppData) -> AppResult<Plan> {
     Ok(Plan {
         text: serde_json::to_string_pretty(data)?,
+        has_archive: false,
         append: None,
     })
 }
@@ -488,7 +634,7 @@ impl Plan {
     }
 
     /// Appends and syncs the runs that move out, before `profiles.json` names them.
-    pub(super) fn write_runs(&self, trash: &Path) -> AppResult<()> {
+    pub(super) fn write_runs(&self, _trash: &Path) -> AppResult<()> {
         let Some(append) = &self.append else {
             return Ok(());
         };
@@ -508,10 +654,8 @@ impl Plan {
             return Err(fail("the file is shorter than expected"));
         }
         if length > append.from {
-            // Left by a crash, or by a newer profiles.json that a backup has replaced since.
-            // Those lines may be the only copy, so they are kept.
-            keep_unnamed(&mut file, append.from, trash)?;
-            file.set_len(append.from)?;
+            // Another writer changed the archive after planning. Do not change its suffix.
+            return Err(fail("the archive changed during the save; retry"));
         }
         file.seek(SeekFrom::Start(append.from))?;
         let written = file
@@ -539,24 +683,23 @@ impl Plan {
     }
 
     /// `profiles.json` now names what write_runs appended.
-    pub(super) fn committed(self) {
+    pub(super) fn committed(self, path: &Path) {
+        if let Some(dir) = path.parent() {
+            // No hint is required on purely pre-migration profiles. In particular, don't
+            // parse or rewrite a second copy after every normal (non-archive) save.
+            if self.has_archive
+                && (self.append.is_some() || !dir.join(LEGACY_ANCHOR).exists())
+                && save_anchor(dir, &self.text).is_err()
+            {
+                eprintln!(
+                    "Profile was saved, but its downgrade recovery hint could not be updated"
+                );
+            }
+        }
         if let Some(append) = self.append {
             remember(&append.dir, append.contents);
         }
     }
-}
-
-fn keep_unnamed(file: &mut File, from: u64, trash: &Path) -> AppResult<()> {
-    fs::create_dir_all(trash)?;
-    let kept = trash.join(format!(
-        "{FILE_PREFIX}unnamed-{}.{FILE_EXTENSION}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    file.seek(SeekFrom::Start(from))?;
-    let mut copy = OpenOptions::new().write(true).create_new(true).open(kept)?;
-    std::io::copy(file, &mut copy)?;
-    copy.sync_all()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -765,7 +908,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn lines_a_crash_left_are_set_aside_before_the_next_append() {
+    fn lines_a_crash_left_stay_in_the_previous_generation_after_the_next_append() {
         let mut fixture = Fixture::new(500);
         let archive = fixture.archives().remove(0);
         let mut file = OpenOptions::new().append(true).open(&archive).unwrap();
@@ -774,9 +917,8 @@ pub(super) mod tests {
         fixture.data.ao_runs[1].revision = 1;
         fixture.save();
         assert_eq!(fixture.read().ao_runs, fixture.data.ao_runs);
-        let aside = fixture.root.path().join("Trash/data-corruption");
-        let kept = fs::read_dir(aside).unwrap().next().unwrap().unwrap();
-        assert_eq!(fs::read(kept.path()).unwrap(), b"half a li");
+        assert_ne!(archive, fixture.dir().join(fixture.marker().unwrap().file));
+        assert!(fs::read(archive).unwrap().ends_with(b"half a li"));
     }
 
     #[test]
@@ -794,5 +936,69 @@ pub(super) mod tests {
             };
             assert!(archive_path(Path::new("data"), &marker).is_err(), "{file}");
         }
+    }
+    #[test]
+    fn an_older_unmarked_backup_does_not_import_runs_from_the_future() {
+        let mut f = Fixture::new(10);
+        let snapshot = f.root.path().join("ten.json");
+        fs::copy(&f.path, &snapshot).unwrap();
+        let expected = f.data.ao_runs.clone();
+        f.data.ao_runs = (0..100).map(run).collect();
+        f.save();
+        assert_eq!(
+            read_valid_data(&snapshot, &f.path).unwrap().ao_runs,
+            expected
+        );
+        // The old complete snapshot restored to the live path isn't a downgraded tail either.
+        fs::copy(&snapshot, &f.path).unwrap();
+        assert_eq!(f.read().ao_runs, expected);
+    }
+
+    #[test]
+    fn a_rollback_then_append_keeps_the_backup_from_the_other_timeline_readable() {
+        let mut f = Fixture::new(100);
+        let earlier = fs::read(&f.path).unwrap();
+        f.data.ao_runs[3].revision = 1;
+        f.save();
+        let later = f.root.path().join("later.json");
+        fs::copy(&f.path, &later).unwrap();
+        let expected = f.data.ao_runs.clone();
+        fs::write(&f.path, earlier).unwrap();
+        f.data = f.read();
+        f.data.ao_runs[0].revision = 2;
+        f.save();
+        assert_eq!(f.read().ao_runs, f.data.ao_runs);
+        assert_eq!(read_valid_data(&later, &f.path).unwrap().ao_runs, expected);
+    }
+
+    #[test]
+    fn missing_archive_can_return_after_two_compaction_thresholds_and_refresh() {
+        let mut f = Fixture::new(100);
+        let a = f.archives().remove(0);
+        let saved = f.root.path().join("unavailable");
+        fs::rename(&a, &saved).unwrap();
+        f.data = f.read();
+        assert_eq!(f.data.ao_runs.len(), 40);
+        f.data.ao_runs.extend((100..100 + MOVE_AT * 2).map(run));
+        f.save();
+        assert!(f.marker().is_some());
+        fs::rename(&saved, &a).unwrap();
+        assert!(deferred_changed(f.dir()));
+        let expected: Vec<_> = (0..100 + MOVE_AT * 2).map(run).collect();
+        assert_eq!(f.read().ao_runs, expected);
+        assert!(!deferred_changed(f.dir()));
+    }
+
+    #[test]
+    fn a_downgrade_can_outlive_the_rotating_backups() {
+        let f = Fixture::new(100);
+        let mut old: AppData = serde_json::from_slice(&fs::read(&f.path).unwrap()).unwrap();
+        old.ao_runs.push(run(100));
+        fs::write(&f.path, serde_json::to_vec(&old).unwrap()).unwrap();
+        // All backups made by the newer version have since rotated away.
+        let backups = f.root.path().join("Trash/data-backups");
+        fs::rename(&backups, f.root.path().join("unavailable-backups")).unwrap();
+        let expected: Vec<_> = (0..101).map(run).collect();
+        assert_eq!(f.read().ao_runs, expected);
     }
 }

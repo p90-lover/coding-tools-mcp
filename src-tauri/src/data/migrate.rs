@@ -211,7 +211,7 @@ pub(super) fn read_valid_data(file: &Path, path: &Path) -> AppResult<AppData> {
     let raw = fs::read_to_string(file)?;
     let mut data: AppData = serde_json::from_str(&raw)?;
     if let Some(dir) = path.parent() {
-        run_archive::restore(dir, &raw, &mut data)?;
+        run_archive::restore(dir, &raw, &mut data, file == path)?;
     }
     Ok(data)
 }
@@ -318,7 +318,7 @@ fn install_data_at(path: &Path, app_root: &Path, data: &AppData) -> AppResult<()
         return Err(error);
     }
     staged.installed();
-    plan.committed();
+    plan.committed(path);
     // The installed inode already has the staged file's restricted permissions.
     // Backup maintenance cannot undo this commit or discard its caller's result.
     match copy_valid_backup(path, app_root) {
@@ -475,13 +475,14 @@ fn move_to_trash(
 
 fn latest_valid_backup(path: &Path, app_root: &Path) -> AppResult<Option<AppData>> {
     let dir = app_root.join("Trash").join("data-backups");
-    if !dir.exists() {
-        return Ok(None);
-    }
-    let mut entries = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
+    let listing = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries = listing.collect::<Result<Vec<_>, _>>()?;
+    entries.retain(|e| e.path().extension().and_then(|v| v.to_str()) == Some("json"));
+    let existed = !entries.is_empty();
     entries.sort_by_key(|entry| {
         entry
             .metadata()
@@ -489,9 +490,19 @@ fn latest_valid_backup(path: &Path, app_root: &Path) -> AppResult<Option<AppData
             .unwrap_or(UNIX_EPOCH)
     });
     for entry in entries.into_iter().rev() {
-        if let Ok(data) = read_valid_data(&entry.path(), path) {
-            return Ok(Some(data));
+        match read_valid_data(&entry.path(), path) {
+            Ok(data) => return Ok(Some(data)),
+            // Do not roll the user's state back because the newest backup is locked.
+            Err(AppError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e.into())
+            }
+            Err(_) => continue,
         }
+    }
+    if existed {
+        return Err(AppError::Message(
+            "No complete profile backup was readable; existing files were preserved".into(),
+        ));
     }
     Ok(None)
 }

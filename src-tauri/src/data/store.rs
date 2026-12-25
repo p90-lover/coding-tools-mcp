@@ -92,6 +92,12 @@ struct FileStamp {
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
+    if path
+        .parent()
+        .is_some_and(super::run_archive::deferred_changed)
+    {
+        return None;
+    }
     let writes = data_writes(path);
     let metadata = std::fs::metadata(path).ok()?;
     Some(FileStamp {
@@ -646,7 +652,7 @@ mod tests {
                 std::path::PathBuf::from(root)
                     .join("aiTemp/store-process-lock")
                     .join(uuid::Uuid::new_v4().to_string())
-                    .join("profiles.json")
+                    .join("data/profiles.json")
             })
             .unwrap_or_else(isolated_fixture);
         crate::data::with_test_file(file.clone(), || {
@@ -694,12 +700,7 @@ mod tests {
 
     #[test]
     fn workspace_secret_roundtrip() {
-        let fixture = std::env::current_dir()
-            .unwrap()
-            .join("aiTemp/isolated-store-tests")
-            .join(uuid::Uuid::new_v4().to_string())
-            .join("profiles.json");
-        crate::data::with_test_file(fixture, || {
+        crate::data::with_test_file(isolated_fixture(), || {
             let id = uuid::Uuid::new_v4().to_string().replace('-', "");
             let mut store = DataStore::load().expect("load");
             store
@@ -713,12 +714,14 @@ mod tests {
         });
     }
 
-    fn isolated_fixture() -> std::path::PathBuf {
+    /// A data file in an app folder of its own. The app folder is two levels up, and a missing
+    /// data file is recovered from its backups: tests sharing one read each other's.
+    pub(super) fn isolated_fixture() -> std::path::PathBuf {
         std::env::current_dir()
             .unwrap()
             .join("aiTemp/isolated-store-tests")
             .join(uuid::Uuid::new_v4().to_string())
-            .join("profiles.json")
+            .join("data/profiles.json")
     }
 
     #[test]
@@ -870,12 +873,7 @@ mod release_finalization_regressions {
     use super::*;
     #[test]
     fn release_finalization_desktop_save_preserves_background_credentials() {
-        let fixture = std::env::current_dir()
-            .unwrap()
-            .join("aiTemp/isolated-store-tests")
-            .join(uuid::Uuid::new_v4().to_string())
-            .join("profiles.json");
-        crate::data::with_test_file(fixture, || {
+        crate::data::with_test_file(super::tests::isolated_fixture(), || {
             let key = format!("release-regression-{}", uuid::Uuid::new_v4());
             let mut desktop = DataStore::load().expect("desktop snapshot");
             DataStore::update_file(|data| {
