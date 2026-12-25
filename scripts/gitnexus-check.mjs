@@ -2,13 +2,17 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, statfsSync, statSync } from 'node:fs';
+import { freemem } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VERSION = '1.6.12';
 const MiB = 1024 * 1024;
+const EXTRA_WRITERS = 2;
+// What one analysis may claim (its heap, its parse worker's and the database's buffer pool), rounded up.
+const ANALYSIS_BYTES = 4096 * MiB;
 const source = /\.(?:[cm]?[jt]sx?|go|py|rs|svelte|vue|java|cs|c|cpp|h|rb|php)$/i;
 const same = (a, b) => typeof a === 'string' && path.relative(a, b) === '';
 
@@ -102,18 +106,100 @@ export function validateResult(command, result, files) {
 }
 
 export async function acquireGraphWriter(lock, { acquireFileLock, FileLockBusyError }, wait = delay) {
-  const deadline = Date.now() + 600_000;
+  const deadline = Date.now() + 3_600_000;
   for (;;) {
-    try {
-      return await acquireFileLock(lock);
-    } catch (error) {
-      if (!(error instanceof FileLockBusyError)) throw error;
-      if (Date.now() >= deadline) throw new Error('Graph writer still busy after 10 minutes. No analysis started; check the current job before retrying.');
+    const candidates = typeof lock === 'function' ? await lock() : [lock];
+    for (const file of candidates) {
+      try {
+        return await acquireFileLock(file);
+      } catch (error) {
+        if (!(error instanceof FileLockBusyError)) throw error;
+      }
     }
+    const names = candidates.map(file => path.basename(file)).join(' or ');
+    if (Date.now() >= deadline) throw new Error(`Graph lock ${names} still busy after 60 minutes. No analysis started; check the current job before retrying.`);
     // Every contested native attempt starts PowerShell on Windows. Poll cheaply for release;
     // only GitNexus may validate process identity and reclaim an abandoned lock.
-    console.error('Waiting for the shared graph writer; no new analysis started.');
-    for (let i = 0; i < 15 && existsSync(lock); i++) await wait(2000);
+    console.error(`Waiting for ${names}; no new analysis started.`);
+    for (let i = 0; i < 15 && candidates.every(file => existsSync(file)); i++) await wait(2000);
+  }
+}
+
+// A one-file diff can still trigger a full rebuild. Bound the materialized input (including
+// untracked files), not the diff. GitNexus 1.6.12 walks with dot:false. Never follow junctions.
+function smallRefresh(state, storage, repo) {
+  const disk = statfsSync(state);
+  if (disk.bavail * disk.bsize < 6144 * MiB) return false;
+  if (statSync(path.join(storage, 'lbug'), { throwIfNoEntry: false })?.size > 96 * MiB) return false;
+  const dirs = [repo];
+  let remaining = 128, bytes = 0;
+  while (dirs.length) {
+    const dir = opendirSync(dirs.pop());
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        if (--remaining < 0) return false;
+        if (entry.name.startsWith('.')) continue;
+        const file = path.join(dir.path, entry.name);
+        if (entry.isDirectory()) dirs.push(file);
+        else if (!entry.isFile() || (bytes += statSync(file).size) > 2 * MiB) return false;
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+  return true;
+}
+
+// Windows fails allocations at the commit limit, often with physical memory still free.
+function freeCommit() {
+  if (process.platform !== 'win32') return freemem();
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+  return result.status === 0 ? Number(result.stdout.trim()) * 1024 || 0 : 0;
+}
+
+// The first writer always runs. Each further one needs room for itself, for every writer before it
+// (one that just started has not claimed its memory yet) and as much again for everything else.
+function extraWriters(state, free) {
+  const disk = statfsSync(state);
+  if (disk.bavail * disk.bsize < 6144 * MiB) return [];
+  const count = Math.min(EXTRA_WRITERS, Math.floor(free() / ANALYSIS_BYTES) - 1);
+  return Array.from({ length: Math.max(0, count) }, (_, index) => path.join(state, `writer-${index + 2}.lock`));
+}
+
+// One contender per index. Different indexes share only the registry, which the pinned repo-manager
+// locks itself, so the writer locks bound memory and disk, not correctness: one writer always, up to
+// two more while this PC has room, and one small checkout. Copies of this script from before the
+// extra writers use writer.lock alone and keep to it.
+export async function withGraphWriter(state, storage, locks, needsRefresh, rebuild, options = {}) {
+  const { wait, repo, free = freeCommit } = typeof options === 'function' ? { wait: options, free: () => 0 } : options;
+  const releaseCheckout = await acquireGraphWriter(`${storage}.refresh.lock`, locks, wait);
+  try {
+    if (!needsRefresh()) return;
+    const writer = path.join(state, 'writer.lock');
+    let eligible = Boolean(repo);
+    const candidates = () => {
+      // Only rescan a small checkout after a wait. An unreadable or changing tree uses
+      // the ordinary writer; errors acquiring either lock still propagate.
+      if (eligible) {
+        try { eligible = smallRefresh(state, storage, repo); }
+        catch (error) {
+          if (!['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EBUSY'].includes(error.code)) throw error;
+          eligible = false;
+        }
+      }
+      // Ask for the memory only when the first writer is taken.
+      const extra = existsSync(writer) ? extraWriters(state, free) : [];
+      return [...(eligible ? [path.join(state, 'small-writer.lock')] : []), writer, ...extra];
+    };
+    const releaseWriter = await acquireGraphWriter(candidates, locks, wait);
+    try {
+      await rebuild();
+    } finally {
+      await releaseWriter();
+    }
+  } finally {
+    await releaseCheckout();
   }
 }
 
@@ -188,8 +274,7 @@ export async function runGraphCheck(argv) {
   }
   const refresh = async (reason, force) => {
     console.error(`Graph refresh: ${reason ?? 'requested'}.`);
-    const unlock = await acquireGraphWriter(path.join(state, 'writer.lock'), locks);
-    try {
+    await withGraphWriter(state, storage, locks, () => force || inspectIndex(paths, before), async () => {
       const current = snapshot(repo);
       if (current.head !== before.head || current.files.join('\0') !== before.files.join('\0')) {
         throw new Error('Checkout changed while waiting for the writer. No rebuild started; re-run on the final diff.');
@@ -205,14 +290,12 @@ export async function runGraphCheck(argv) {
         const unresolved = inspectIndex(paths, before);
         if (unresolved) throw new Error(`Index incomplete after refresh: ${unresolved}`);
       }
-    } finally {
-      await unlock();
-    }
+    }, { repo });
   };
   const reason = inspectIndex(paths, before);
   if (reason || values.refresh) await refresh(reason, values.refresh);
   const query = () => command === 'impact'
-    ? run([command, target, '--direction', 'upstream', '--repo', repo])
+    ? run([command, target, '--direction', 'upstream', '--repo', repo, '--limit', '1000'])
     : spawnSync(process.execPath, ['--max-old-space-size=1536', path.join(import.meta.dirname, 'gitnexus-check-changes.mjs'), cli], opts);
   let result = query();
   if (command === 'detect-changes' && result.status === 2 && !values.refresh &&

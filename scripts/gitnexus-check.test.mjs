@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
+import { acquireGraphWriter, withGraphWriter, inspectIndex, parserSettings, resolveCli, runGraphCheck, validateResult } from './gitnexus-check.mjs';
 
 function fixture(t) {
   const parent = path.resolve(import.meta.dirname, '../aiTemp');
@@ -131,6 +131,7 @@ test('preserves risk and refuses errors, partial impact and interrupted processe
   const check = data => validateResult('impact', success(JSON.stringify(data)), []);
   for (const risk of ['UNKNOWN', 'CRITICAL', 'HIGH']) assert.equal(JSON.parse(check({ ...impact, risk })).risk, risk);
   for (const field of ['error', 'partial', 'truncated']) assert.throws(() => check({ ...impact, [field]: true }));
+  assert.throws(() => check({ ...impact, pagination: { limit: 1000, truncated: true } }), /Incomplete/);
   assert.throws(() => validateResult('impact', { status: null, signal: 'SIGTERM', stdout: '', stderr: '' }, []), /SIGTERM/);
 });
 
@@ -154,6 +155,135 @@ test('waits without hammering the native lock and still requires a verified acqu
   assert.equal(unlock, release);
   locks.acquireFileLock = async () => { throw new Error('permission denied'); };
   await assert.rejects(acquireGraphWriter(lock, locks), /permission denied/);
+});
+
+test('concurrent checks share a checkout refresh, serialize writers and release both locks on errors', async t => {
+  const { root, storage } = fixture(t);
+  const held = new Set(), fresh = new Set();
+  const writer = path.join(root, 'writer.lock');
+  let entries = 0, active = 0;
+  class Busy extends Error {}
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    if (held.has(file)) throw new Busy();
+    held.add(file);
+    writeFileSync(file, 'held');
+    if (file === writer) entries++;
+    return () => { held.delete(file); rmSync(file); };
+  } };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const check = index => withGraphWriter(root, index, locks, () => !fresh.has(index), async () => {
+    assert.equal(++active, 1);
+    await tick();
+    fresh.add(index);
+    active--;
+  }, tick);
+  await Promise.all([check(storage), check(storage), check(storage + '-other')]);
+  assert.equal(entries, 2);
+  assert.equal(fresh.size, 2);
+  await assert.rejects(withGraphWriter(root, storage, locks, () => true, async () => { throw new Error('failed rebuild'); }, tick), /failed rebuild/);
+  assert.equal(held.size, 0);
+});
+
+test('without spare memory small refreshes can overlap, but only one large refresh can run and a checkout never races itself', async t => {
+  const { root, storage, repo } = fixture(t);
+  const large = path.join(root, 'large');
+  mkdirSync(large);
+  writeFileSync(path.join(large, 'untracked.js'), Buffer.alloc(2 * 1024 * 1024 + 1));
+  const held = new Set(), running = new Set(), fresh = new Set();
+  const writer = path.join(root, 'writer.lock'), small = path.join(root, 'small-writer.lock');
+  let peak = 0, heavy = 0, builds = 0;
+  class Busy extends Error {}
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    if (held.has(file)) throw new Busy();
+    held.add(file);
+    writeFileSync(file, 'held');
+    return () => { held.delete(file); rmSync(file); };
+  } };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const check = (name, checkout) => withGraphWriter(root, storage + name, locks, () => !fresh.has(name), async () => {
+    assert.ok(!running.has(name));
+    builds++;
+    running.add(name);
+    if (checkout === large) assert.equal(++heavy, 1);
+    peak = Math.max(peak, running.size);
+    if (running.size === 2) assert.ok(held.has(writer) && held.has(small));
+    await tick();
+    fresh.add(name);
+    running.delete(name);
+    if (checkout === large) heavy--;
+  }, { repo: checkout, wait: tick, free: () => 0 });
+  await Promise.all([check('a', large), check('b', large), check('c', repo), check('c', repo)]);
+  assert.equal(peak, 2);
+  assert.equal(builds, 3);
+  assert.equal(held.size, 0);
+  peak = 0;
+  await Promise.all([check('d', repo), check('e', repo), check('f', repo)]);
+  assert.equal(peak, 2);
+  assert.equal(held.size, 0);
+});
+
+test('large refreshes of different checkouts overlap as far as free memory allows, and never on one index', async t => {
+  const { root, storage } = fixture(t);
+  const GiB = 1024 ** 3;
+  class Busy extends Error {}
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const peakWith = async (free, names) => {
+    const held = new Set(), running = new Set(), fresh = new Set();
+    let peak = 0, builds = 0;
+    const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+      if (held.has(file)) throw new Busy();
+      held.add(file);
+      writeFileSync(file, 'held');
+      return () => { held.delete(file); rmSync(file); };
+    } };
+    await Promise.all(names.map(name => withGraphWriter(root, storage + name, locks, () => !fresh.has(name), async () => {
+      assert.ok(!running.has(name), 'one index, one writer');
+      builds++;
+      running.add(name);
+      peak = Math.max(peak, running.size);
+      for (let i = 0; i < 40; i++) await tick();
+      fresh.add(name);
+      running.delete(name);
+    }, { free: () => free, wait: tick })));
+    assert.equal(held.size, 0, 'every slot is given back');
+    assert.equal(builds, new Set(names).size, 'a checkout someone else just refreshed is not refreshed again');
+    return peak;
+  };
+  const names = ['a', 'b', 'c', 'd', 'e', 'a', 'b'];
+  assert.equal(await peakWith(0, names), 1, 'the memory could not be read, or there is none to spare');
+  assert.equal(await peakWith(7 * GiB, names), 1);
+  assert.equal(await peakWith(8 * GiB, names), 2);
+  assert.equal(await peakWith(12 * GiB, names), 3);
+  assert.equal(await peakWith(200 * GiB, names), 3, 'one shared disk: never more than three');
+});
+
+test('a small refresh cannot ignore a lock error or use its old size after queueing', async t => {
+  const { root, storage, repo } = fixture(t);
+  const writer = path.join(root, 'writer.lock'), small = path.join(root, 'small-writer.lock');
+  const checkout = `${storage}.refresh.lock`;
+  const held = new Set();
+  class Busy extends Error {}
+  let denied = true, busy = true;
+  const locks = { FileLockBusyError: Busy, acquireFileLock: async file => {
+    if (file === small && denied) throw new Error('permission denied');
+    if (file !== checkout && busy) throw new Busy();
+    held.add(file);
+    return () => held.delete(file);
+  } };
+  const run = () => withGraphWriter(root, storage, locks, () => true, async () => {
+    assert.deepEqual(held, new Set([checkout, writer]));
+    throw new Error('rebuild failed');
+  }, { repo, free: () => 0, wait: async () => {
+    writeFileSync(path.join(repo, 'extra.ts'), Buffer.alloc(2 * 1024 * 1024 + 1));
+    rmSync(small);
+    busy = false;
+  } });
+  await assert.rejects(run(), /permission denied/);
+  assert.equal(held.size, 0);
+  denied = false;
+  for (const file of [writer, small]) writeFileSync(file, 'held');
+  await assert.rejects(run(), /rebuild failed/);
+  assert.equal(held.size, 0);
 });
 
 test('the direct CLI bounds parser startup, prefetch and idle time without shrinking file coverage', () => {
